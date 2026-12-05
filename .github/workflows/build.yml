@@ -69,13 +69,16 @@ jobs:
             --prefix=/usr
 
       - name: Compile
+        id: linux-compile
         run: |
+          set -e
           ccache --zero-stats
+          trap 'ccache --show-stats || true' EXIT
           ninja -C build -j$(nproc)
-          ccache --show-stats
 
       - name: Save Linux compiler cache
-        if: steps.linux-cache.outputs.cache-hit != 'true'
+        # Keep successfully compiled objects even when a later link fails.
+        if: ${{ !cancelled() && (steps.linux-compile.outcome == 'success' || steps.linux-compile.outcome == 'failure') && steps.linux-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: .ccache
@@ -174,15 +177,18 @@ jobs:
             --prefix="$prefix" --bindir=bin --datadir=share
 
       - name: Compile
+        id: windows-compile
         shell: msys2 {0}
         run: |
           set -euo pipefail
+          set -e
           ccache --zero-stats
+          trap 'ccache --show-stats || true' EXIT
           ninja -C build -j4
-          ccache --show-stats
 
       - name: Save Windows compiler cache
-        if: steps.windows-cache.outputs.cache-hit != 'true'
+        # Keep successfully compiled objects even when a later link fails.
+        if: ${{ !cancelled() && (steps.windows-compile.outcome == 'success' || steps.windows-compile.outcome == 'failure') && steps.windows-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: .ccache
