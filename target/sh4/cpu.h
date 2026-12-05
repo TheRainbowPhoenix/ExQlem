@@ -202,6 +202,7 @@ typedef struct CPUArchState {
     uint32_t features;
 
     void *intc_handle;
+    int (*intc_vector_cb)(void *opaque, int imask);
     int in_sleep;               /* SR_BL ignored during sleep */
     memory_content *movcal_backup;
     memory_content **movcal_backup_tail;
