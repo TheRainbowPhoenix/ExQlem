@@ -10,9 +10,22 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: exqlem-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: "ccache gcc"
+      CXX: "ccache g++"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_MAXSIZE: 650M
 
     steps:
       - name: Checkout source
@@ -22,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential \
+            build-essential ccache \
             ninja-build \
             pkg-config \
             python3 \
@@ -34,6 +47,15 @@ jobs:
             libslirp-dev \
             libfdt-dev \
             zlib1g-dev
+
+      - name: Restore Linux compiler cache
+        id: linux-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: exqlem-ccache-linux-x86_64-qemu-10.1.0-${{ github.sha }}
+          restore-keys: |
+            exqlem-ccache-linux-x86_64-qemu-10.1.0-
 
       - name: Configure QEMU
         run: |
@@ -48,7 +70,16 @@ jobs:
 
       - name: Compile
         run: |
+          ccache --zero-stats
           ninja -C build -j$(nproc)
+          ccache --show-stats
+
+      - name: Save Linux compiler cache
+        if: steps.linux-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: exqlem-ccache-linux-x86_64-qemu-10.1.0-${{ github.sha }}
 
       - name: Verify EX-word machine
         run: |
@@ -66,3 +97,197 @@ jobs:
         with:
           name: ExQlem-linux-x86_64
           path: ExQlem-linux-x86_64.tar.gz
+
+      - name: Upload Linux diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-linux-logs-${{ github.run_id }}
+          path: |
+            build/config.log
+            build/meson-logs/meson-log.txt
+          if-no-files-found: ignore
+
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CC: "ccache gcc"
+      CXX: "ccache g++"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_MAXSIZE: 650M
+
+    steps:
+      - name: Preserve Unix line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Set up MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            base-devel git bzip2
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-ccache
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-pixman
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-pip
+            mingw-w64-x86_64-python-setuptools
+
+      - name: Restore Windows compiler cache
+        id: windows-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: exqlem-ccache-windows-x86_64-mingw64-qemu-10.1.0-${{ github.sha }}
+          restore-keys: |
+            exqlem-ccache-windows-x86_64-mingw64-qemu-10.1.0-
+
+      - name: Configure QEMU with SDL2
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --break-system-packages 'pycotap==1.3.1'
+          mkdir -p build
+          prefix="$(cygpath -m "$PWD/dist/ExQlem-windows-x86_64")"
+          cd build
+          ../configure \
+            --target-list=sh4eb-softmmu \
+            --without-default-features \
+            --enable-tcg --enable-fdt=internal --enable-pixman \
+            --enable-sdl --disable-gtk \
+            --disable-docs --disable-werror --disable-plugins \
+            --disable-guest-agent \
+            --prefix="$prefix" --bindir=bin --datadir=share
+
+      - name: Compile
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          ccache --zero-stats
+          ninja -C build -j4
+          ccache --show-stats
+
+      - name: Save Windows compiler cache
+        if: steps.windows-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: exqlem-ccache-windows-x86_64-mingw64-qemu-10.1.0-${{ github.sha }}
+
+      - name: Install and bundle recursive MinGW DLL dependencies
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          ninja -C build install
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+
+          root = Path('dist/ExQlem-windows-x86_64')
+          bindir = root / 'bin'
+          prefix = Path(subprocess.check_output(
+              ['cygpath', '-m', '/mingw64'], text=True).strip())
+          available = {p.name.lower(): p for p in (prefix / 'bin').glob('*.dll')}
+          system = Path(os.environ['SystemRoot']) / 'System32'
+          system_dlls = {p.name.lower() for p in system.glob('*.dll')}
+          queue = list(bindir.glob('*.exe')) + list(bindir.glob('*.dll'))
+          assert (bindir / 'qemu-system-sh4eb.exe').is_file(), 'Missing emulator'
+          assert (bindir / 'qemu-system-sh4ebw.exe').is_file(), 'Missing GUI emulator'
+          seen = {p.name.lower() for p in queue}
+          while queue:
+              binary = queue.pop()
+              imports = subprocess.check_output(
+                  [str(prefix / 'bin/objdump.exe'), '-p', str(binary)], text=True)
+              for name in re.findall(r'DLL Name:\s*(\S+)', imports):
+                  key = name.lower()
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  if key in available:
+                      source = available[key]
+                      destination = bindir / source.name
+                      shutil.copy2(source, destination)
+                      queue.append(destination)
+                  elif key not in system_dlls and not key.startswith(('api-ms-', 'ext-ms-')):
+                      raise RuntimeError(f'Unresolved DLL import {name} in {binary}')
+
+          for name in ('COPYING', 'COPYING.LIB', 'LICENSE'):
+              if Path(name).is_file():
+                  shutil.copy2(name, root / name)
+          licenses = prefix / 'share/licenses'
+          if licenses.is_dir():
+              shutil.copytree(licenses, root / 'licenses', dirs_exist_ok=True)
+          for name in ('GPL', 'BSD-2-Clause'):
+              source = Path('subprojects/dtc') / name
+              if source.is_file():
+                  destination = root / 'licenses/dtc' / name
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(source, destination)
+          (root / 'README.txt').write_text(
+              'ExQlem native Windows x64 build (QEMU 10.1.0).\n'
+              'Run from PowerShell or Command Prompt. Example:\n'
+              '  bin\\qemu-system-sh4eb.exe -machine exword,dump=C:\\path\\to\\_CN_DUMP -display sdl\n'
+              'Provide your own legally obtained firmware.\n',
+              encoding='utf-8')
+          print(f'Bundled {len(list(bindir.glob("*.dll")))} DLLs')
+          PY
+          pacman -Q > dist/ExQlem-windows-x86_64/BUILD-PACKAGES.txt
+          git rev-parse HEAD > dist/ExQlem-windows-x86_64/SOURCE_COMMIT
+
+      - name: Verify packaged emulator without MSYS2 on PATH
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $qemu = (Resolve-Path 'dist/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe').Path
+          & $qemu --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $machines = & $qemu -machine help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($machines -match '^exword\s')) { throw 'EX-word machine not registered' }
+          $displays = & $qemu -display help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($displays -match '^\s*sdl\s*$')) { throw 'SDL display not registered' }
+
+      - name: Archive Windows distribution
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/ExQlem-windows-x86_64 -DestinationPath dist/ExQlem-windows-x86_64.zip
+          $hash = (Get-FileHash dist/ExQlem-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  ExQlem-windows-x86_64.zip" | Set-Content dist/SHA256SUMS-windows -Encoding ascii
+
+      - name: Upload Windows emulator
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-windows-x86_64
+          path: |
+            dist/ExQlem-windows-x86_64.zip
+            dist/SHA256SUMS-windows
+          if-no-files-found: error
+
+      - name: Upload Windows diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-windows-logs-${{ github.run_id }}
+          path: |
+            build/config.log
+            build/config-host.mak
+            build/meson-logs/meson-log.txt
+          if-no-files-found: ignore
