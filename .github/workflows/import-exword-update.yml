@@ -1,0 +1,118 @@
+name: Import reviewed EX-word device update
+
+# One-time, exact-archive import. No arbitrary archives or pull requests.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'exqlem-ubc-btu-scif-usb.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: exqlem-reviewed-device-import
+  cancel-in-progress: false
+
+jobs:
+  import:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Validate archive and stage exactly the 22 reviewed files
+        run: |
+          git config core.autocrlf false
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          import subprocess
+          import zipfile
+          
+          archive = Path("exqlem-ubc-btu-scif-usb.zip")
+          manifest = {
+              "hw/sh4/exword.c": ("1adc9eea44a37f315d4600396d8caba476904bf3", "da01fac80aa96db9dad545e93d2ea874c5e4b930", 0o644),
+              "target/sh4/cpu.c": ("4f561e8c912f3340db29bdefe5e5b535472b2ac0", "717dd8c1107b6c6002ced5cc0754dea4d668ddc6", 0o644),
+              "target/sh4/cpu.h": ("6215a44e41be01d85446d610d61576b29333329a", "d0f88065c750be6cd13a590cb1904ee5a6919773", 0o644),
+              "target/sh4/helper.c": ("436a9462059844b6bd73433ec8df66b39f8d0ef9", "539d909bb55f35898745f4849f4f3f1ea5cb434b", 0o644),
+              "target/sh4/helper.h": ("29011d3dbbb78ba943adbe2dec4021cc3f91b4de", "9a9c81d02befe034c038ed483cc8d134f4b9c68d", 0o644),
+              "target/sh4/meson.build": ("fe09f96684b5de59ea7bfd5cae9a38a9e0227b75", "dfe0828e4f8c9b5ab0bb10234d9698f0cc7b33f3", 0o644),
+              "target/sh4/op_helper.c": ("557b1bf49723035aec99d32af82ac893b6cbb751", "66c19542af833c1323c30cdaef39e1410186a2b7", 0o644),
+              "target/sh4/translate.c": ("70fd13aa3f55e6baed444283fe1814e672d7f5bc", "fb68e6a4c9e7b8abb7863d8c9f6977a9a7f016bb", 0o644),
+              "target/sh4/btu.c": (None, "5279c23be74af31a1f613517b21ce7ba81e57fa9", 0o644),
+              "exword/README.md": ("a4cb6a97525ec58d4e67e8fb3e5ec4cfe7a7eb31", "9d90c6bb9ad82b630020c7539d9f09966f9e3e62", 0o644),
+              "exword/docs/UBC-BTU-SCIF-USB.md": (None, "ec0197dfe6fcc18fc2271c573e0d9a5935e61e53", 0o644),
+              "exword/test/btu.c": (None, "e5a838b8b5558608d6ef030b9e7ea335af1e372e", 0o644),
+              "exword/test/btu_asm.S": (None, "8f540df4c7504d749aceff967ddee2c72fd34cbb", 0o644),
+              "exword/test/build.sh": (None, "0899ced99d2ea58f3eddd4b5ed3c423b6d390657", 0o755),
+              "exword/test/exw.h": (None, "813276302422b4dffa935b458c47a4fbe1f857db", 0o644),
+              "exword/test/serial.c": (None, "22f79bd1434607b8a24cbceeacd84b550e37ac57", 0o644),
+              "exword/test/ubc.c": (None, "68818d090dec26c932cc65befbce0214beed34c1", 0o644),
+              "exword/test/ubc_asm.S": (None, "3f28223df73df3c696de608519d1757692c2803b", 0o644),
+              "exword/test/usb.c": (None, "95e8119ce490b76a05dd0f53ef0cc170d21354d2", 0o644),
+              "exword/tools/selftest.py": (None, "c5639e208069b643e4cd9dd30f10746a78510860", 0o755),
+              "exword/tools/usbhost.py": (None, "a11a4dbe41afd2d4898b11c88a4ad3534f89946b", 0o644),
+              "exword/tools/usbtest.py": (None, "bd3e12ba82e734db46da1b4fad2b7127b878e450", 0o755),
+          }
+          expected = "2a481c52d58705b9a9c0200205895b65406dafadb4829bc0ccb65ea0197ac5bd"
+          if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+              raise SystemExit("Incorrect ZIP: SHA-256 does not match the reviewed attachment")
+          
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+          
+          def blob_sha(data):
+              return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+          
+          with zipfile.ZipFile(archive) as z:
+              names = z.namelist()
+              if len(names) != len(manifest) or set(names) != set(manifest):
+                  raise SystemExit("Unexpected ZIP contents")
+              payload = {}
+              for name, (old, new, mode) in manifest.items():
+                  current = subprocess.run(
+                      ["git", "rev-parse", "--verify", "HEAD:" + name],
+                      text=True, capture_output=True
+                  )
+                  actual = current.stdout.strip() if current.returncode == 0 else None
+                  if actual != old:
+                      raise SystemExit(f"Base changed for {name}: {actual} != {old}")
+                  data = z.read(name)
+                  if blob_sha(data) != new:
+                      raise SystemExit(f"Unexpected blob hash for {name}")
+                  payload[name] = data
+              # All archive contents and current source versions validated before writing.
+              for name, data in payload.items():
+                  path = Path(name)
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  path.write_bytes(data)
+                  path.chmod(manifest[name][2])
+                  subprocess.run(["git", "add", "--", name], check=True)
+                  if git("rev-parse", ":" + name) != manifest[name][1]:
+                      raise SystemExit(f"Staged file hash mismatch for {name}")
+                  print(f"Verified and staged {name}")
+              subprocess.run(["git", "rm", "--", str(archive)], check=True)
+              changed = set(git("diff", "--cached", "--name-only").splitlines())
+              if changed != set(manifest) | {str(archive)}:
+                  raise SystemExit("Unexpected staged changes")
+              subprocess.run(["git", "diff", "--cached", "--stat"], check=True)
+          PY
+
+      - name: Commit imported source
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Add EX-word UBC, BTU, SCIF and USB emulation and self-tests"
+          git push origin HEAD:main
+
+      # A push using GITHUB_TOKEN does not normally trigger another push workflow.
+      - name: Start existing Linux and Windows build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build.yml --ref main
