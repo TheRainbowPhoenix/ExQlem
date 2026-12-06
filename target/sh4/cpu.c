@@ -51,7 +51,8 @@ static TCGTBCPUState superh_get_tb_cpu_state(CPUState *cs)
     flags = env->flags
             | (env->fpscr & TB_FLAG_FPSCR_MASK)
             | (env->sr & TB_FLAG_SR_MASK)
-            | (env->movcal_backup ? TB_FLAG_PENDING_MOVCA : 0); /* Bit 3 */
+            | (env->movcal_backup ? TB_FLAG_PENDING_MOVCA : 0) /* Bit 3 */
+            | (env->ubc.active ? TB_FLAG_UBC : 0);
 #ifdef CONFIG_USER_ONLY
     flags |= TB_FLAG_UNALIGN * !cs->prctl_unalign_sigbus;
 #endif

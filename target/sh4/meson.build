@@ -1,5 +1,6 @@
 sh4_ss = ss.source_set()
 sh4_ss.add(files(
+  'btu.c',
   'cpu.c',
   'gdbstub.c',
   'helper.c',

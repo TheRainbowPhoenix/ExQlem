@@ -25,6 +25,8 @@
 #include "ui/console.h"
 #include "ui/input.h"
 #include "exec/cputlb.h"
+#include "exec/tb-flush.h"
+#include "chardev/char-fe.h"
 #include "exword_intr.h"
 
 #define PCLK_HZ        33000000ULL
@@ -111,6 +113,22 @@ struct ExwordMachine {
     QemuConsole *con;
     bool lcd_dirty;
     int lcd_frames;
+
+    /* SCIF (serial) */
+    CharBackend scif_chr;
+    uint16_t scsmr, scscr, scfsr, scfcr, sclsr;
+    uint8_t scbrr;
+    uint8_t scif_rx[16];
+    int scif_nrx;
+    bool scif_irq;
+    MemoryRegion io_scif, io_ubc, io_btu;
+    bool btu;
+
+    /* USB function controller + host bridge */
+    struct UsbDev *usb;
+    CharBackend usb_chr;
+    char *usb_chr_id;
+    MemoryRegion io_usb;
 
     /* direct boot */
     bool have_kernel;
@@ -1991,6 +2009,746 @@ static const MemoryRegionOps ccn_ops = {
     .valid.min_access_size = 1, .valid.max_access_size = 4,
 };
 
+
+/* ------------------------------------------------------------------ */
+/* UBC (User Break Controller) at 0xff200000                           */
+/* ------------------------------------------------------------------ */
+
+#define UBC_CCMFR 0x600
+#define UBC_CBCR  0x620
+
+static bool ubc_chan_on(const struct SH4UBC *u, int ch)
+{
+    return (u->cbr[ch] & 1) && (u->crr[ch] & 1) && ((u->cbr[ch] >> 4) & 1);
+}
+
+static void ubc_sync(ExwordMachine *m)
+{
+    struct SH4UBC *u = &m->env->ubc;
+    bool act = ubc_chan_on(u, 0) || ubc_chan_on(u, 1);
+
+    if (!act) {
+        u->post = 0;
+    }
+    if (act != u->active) {
+        u->active = act;
+        /* TBs are keyed on TB_FLAG_UBC but chained ones must be dropped */
+        tb_flush(m->cs);
+    }
+}
+
+static uint64_t ubc_read(void *opaque, hwaddr off, unsigned size)
+{
+    ExwordMachine *m = opaque;
+    struct SH4UBC *u = &m->env->ubc;
+
+    switch (off) {
+    case 0x00: return u->cbr[0];
+    case 0x04: return u->crr[0];
+    case 0x08: return u->car[0];
+    case 0x0c: return u->camr[0];
+    case 0x20: return u->cbr[1];
+    case 0x24: return u->crr[1];
+    case 0x28: return u->car[1];
+    case 0x2c: return u->camr[1];
+    case 0x30: return u->cdr1;
+    case 0x34: return u->cdmr1;
+    case 0x38: return u->cetr1;
+    case UBC_CCMFR: return u->ccmfr;
+    case UBC_CBCR: return u->cbcr;
+    }
+    return 0;
+}
+
+static void ubc_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    ExwordMachine *m = opaque;
+    struct SH4UBC *u = &m->env->ubc;
+
+    switch (off) {
+    case 0x00: u->cbr[0] = v; break;
+    case 0x04: u->crr[0] = v; break;
+    case 0x08: u->car[0] = v; break;
+    case 0x0c: u->camr[0] = v; break;
+    case 0x20: u->cbr[1] = v; break;
+    case 0x24: u->crr[1] = v; break;
+    case 0x28: u->car[1] = v; break;
+    case 0x2c: u->camr[1] = v; break;
+    case 0x30: u->cdr1 = v; break;
+    case 0x34: u->cdmr1 = v; break;
+    case 0x38: u->cetr1 = v; break;
+    case UBC_CCMFR: u->ccmfr &= v | ~3u; break;     /* write 0 to clear */
+    case UBC_CBCR: u->cbcr = v & 1; break;
+    default: return;
+    }
+    ubc_sync(m);
+}
+
+static const MemoryRegionOps ubc_ops = {
+    .read = ubc_read, .write = ubc_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 4, .valid.max_access_size = 4,
+};
+
+/* ------------------------------------------------------------------ */
+/* BTU register block at 0xa4170000 (registers as used by the A5407CA  */
+/* JBlend firmware; the unit itself is target/sh4/btu.c)               */
+/* ------------------------------------------------------------------ */
+
+#define BTU_SIGNATURE 0x000edcba
+
+static uint64_t btu_read(void *opaque, hwaddr off, unsigned size)
+{
+    ExwordMachine *m = opaque;
+
+    return off < 0x20 ? m->env->btu.ctl[off / 4] : 0;
+}
+
+static void btu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    ExwordMachine *m = opaque;
+
+    if (off < 0x20 && off != 0x1c) {
+        if (off == 0x0c || off == 0x10 || off == 0x14) {
+            v &= 0xffff;                            /* 16-bit config words */
+        }
+        m->env->btu.ctl[off / 4] = v;
+    }
+}
+
+static const MemoryRegionOps btu_ops = {
+    .read = btu_read, .write = btu_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1, .valid.max_access_size = 4,
+};
+
+/* ------------------------------------------------------------------ */
+/* SCIF0 at 0x04410000 (register semantics follow clemu's scif.rs)     */
+/* ------------------------------------------------------------------ */
+
+#define FS_ER   0x0080
+#define FS_TEND 0x0040
+#define FS_TDFE 0x0020
+#define FS_BRK  0x0010
+#define FS_RDF  0x0002
+#define FS_DR   0x0001
+#define SCR_TIE 0x0080
+#define SCR_RIE 0x0040
+#define SCR_TEIE 0x0008
+
+static void scif_refresh(ExwordMachine *m)
+{
+    static const int rtrg[4] = { 1, 4, 8, 14 };
+    int trig = rtrg[(m->scfcr >> 6) & 3];
+    bool irq;
+
+    m->scfsr &= ~(FS_DR | FS_RDF);
+    if (m->scif_nrx >= trig) {
+        m->scfsr |= FS_RDF;
+    } else if (m->scif_nrx > 0) {
+        m->scfsr |= FS_DR;
+    }
+    m->scfsr |= FS_TEND | FS_TDFE;          /* transmitter drains instantly */
+
+    irq = ((m->scscr & SCR_RIE) && (m->scfsr & 0x93)) ||
+          ((m->scscr & SCR_TIE) && (m->scfsr & FS_TDFE)) ||
+          ((m->scscr & SCR_TEIE) && (m->scfsr & 0x90));
+    if (irq != m->scif_irq) {
+        m->scif_irq = irq;
+        if (irq) {
+            intr_raise(m, INTR_SCIF);
+        } else {
+            intr_ack(m, INTR_SCIF);
+        }
+    }
+}
+
+static int scif_can_read(void *opaque)
+{
+    ExwordMachine *m = opaque;
+
+    return 16 - m->scif_nrx;
+}
+
+static void scif_rx(void *opaque, const uint8_t *buf, int size)
+{
+    ExwordMachine *m = opaque;
+
+    for (int i = 0; i < size && m->scif_nrx < 16; i++) {
+        m->scif_rx[m->scif_nrx++] = buf[i];
+    }
+    scif_refresh(m);
+}
+
+static uint64_t scif_read(void *opaque, hwaddr off, unsigned size)
+{
+    ExwordMachine *m = opaque;
+    uint64_t v = 0;
+
+    switch (off) {
+    case 0x00: return m->scsmr;
+    case 0x04: return m->scbrr;
+    case 0x08: return m->scscr;
+    case 0x10: scif_refresh(m); return m->scfsr;
+    case 0x14:
+        if (m->scif_nrx) {
+            v = m->scif_rx[0];
+            memmove(m->scif_rx, m->scif_rx + 1, --m->scif_nrx);
+            scif_refresh(m);
+            qemu_chr_fe_accept_input(&m->scif_chr);
+        }
+        return v;
+    case 0x18: return m->scfcr;
+    case 0x1c: return m->scif_nrx;              /* TFDC always 0 */
+    case 0x24: return m->sclsr;
+    }
+    return 0;
+}
+
+static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    ExwordMachine *m = opaque;
+
+    switch (off) {
+    case 0x00: m->scsmr = v & 0xfb; break;
+    case 0x04: m->scbrr = v; break;
+    case 0x08: m->scscr = v & 0xfffb; break;
+    case 0x0c: {
+        uint8_t c = v;
+        if (qemu_chr_fe_backend_connected(&m->scif_chr)) {
+            qemu_chr_fe_write_all(&m->scif_chr, &c, 1);
+        }
+        break;
+    }
+    case 0x10:                                  /* write 0 to clear */
+        m->scfsr &= v | 0xff0c;
+        break;
+    case 0x18:
+        m->scfcr = v & 0x7ff;
+        if (v & 2) {                            /* RFRST */
+            m->scif_nrx = 0;
+        }
+        break;
+    case 0x24: m->sclsr &= v; break;
+    default: return;
+    }
+    scif_refresh(m);
+}
+
+static const MemoryRegionOps scif_ops = {
+    .read = scif_read, .write = scif_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1, .valid.max_access_size = 4,
+};
+
+
+/* ------------------------------------------------------------------ */
+/* USB function controller (SH7305 USBHS) at 0x04d80000                */
+/*                                                                     */
+/* The bus side is a chardev ("usbbridge=<id>" machine option) speaking a    */
+/* tiny URB-level protocol, frames are  type:u8 len:u16be payload :    */
+/*   host->dev 01 RESET | 02 SETUP[8] | 03 OUT[ep,data..] | 04 INREQ[ep,u16 max] */
+/*   dev->host 81 IN[ep,data..] | 82 STALL[ep] | 83 ACK[ep] | 84 EVENT[kind] */
+/* tools/usbhost.py implements the host side.                          */
+/* ------------------------------------------------------------------ */
+
+#define USB_NPIPE   10
+#define USB_PKT     512
+#define USB_RXQ     8
+
+#define UI_VBINT 0x8000
+#define UI_DVST  0x1000
+#define UI_CTRT  0x0800
+#define UI_BEMP  0x0400
+#define UI_NRDY  0x0200
+#define UI_BRDY  0x0100
+#define UI_VBSTS 0x0080
+#define UI_VALID 0x0008
+
+typedef struct UsbPipe {
+    uint16_t cfg, maxp, ctr, buf, peri;
+    uint8_t rxq[USB_RXQ][USB_PKT];
+    int rxl[USB_RXQ], rxhead, rxcnt, rxpos;
+    uint8_t tx[USB_PKT]; int txlen;
+    uint8_t txq[USB_RXQ][USB_PKT]; int txql[USB_RXQ], txhead, txcnt;
+    int in_req;
+} UsbPipe;
+
+typedef struct UsbDev {
+    uint16_t syscfg, buswait, sysstat, dvstctr, intenb0, intenb1;
+    uint16_t brdyenb, nrdyenb, bempenb, brdysts, nrdysts, bempsts;
+    uint16_t intsts0;               /* latched: VBINT DVST CTRT VALID */
+    uint16_t sofcfg, usbaddr, usbreq, usbval, usbindx, usbleng, pipesel;
+    uint16_t fifosel[3], dcpcfg, dcpmaxp, reg_c2, testmode;
+    int dvsq, ctsq;
+    bool vbus, ccpl_done, ack_pending, ack_stall;
+    UsbPipe pipe[USB_NPIPE];
+    uint8_t latch[0x100];
+    uint8_t fr[8]; int frlen, frneed;   /* frame reassembly */
+} UsbDev;
+
+static void usb_tx(ExwordMachine *m, uint8_t type, uint8_t ep,
+                   const uint8_t *d, int n)
+{
+    uint8_t h[4] = { type, (n + 1) >> 8, (n + 1) & 0xff, ep };
+
+    if (qemu_chr_fe_backend_connected(&m->usb_chr)) {
+        qemu_chr_fe_write_all(&m->usb_chr, h, 4);
+        if (n) {
+            qemu_chr_fe_write_all(&m->usb_chr, d, n);
+        }
+    }
+}
+
+static void usb_update_irq(ExwordMachine *m)
+{
+    UsbDev *u = m->usb;
+    uint16_t st = u->intsts0 & (UI_VBINT | UI_DVST | UI_CTRT);
+    bool irq;
+
+    if (u->bempsts & u->bempenb) { st |= UI_BEMP; }
+    if (u->nrdysts & u->nrdyenb) { st |= UI_NRDY; }
+    if (u->brdysts & u->brdyenb) { st |= UI_BRDY; }
+    irq = (st & u->intenb0 & 0xfe00) != 0;
+    if (irq) {
+        intr_raise(m, INTR_USB0);
+    } else {
+        intr_ack(m, INTR_USB0);
+    }
+}
+
+static UsbPipe *usb_find_pipe(UsbDev *u, int ep, bool in)
+{
+    if (ep == 0) {
+        return &u->pipe[0];
+    }
+    for (int i = 1; i < USB_NPIPE; i++) {
+        uint16_t c = u->pipe[i].cfg;
+        if ((c & 0xf) == ep && !!(c & 0x10) == in && (c & 0xc000)) {
+            return &u->pipe[i];
+        }
+    }
+    return NULL;
+}
+
+static int usb_pipe_idx(UsbDev *u, UsbPipe *p) { return p - u->pipe; }
+
+static void usb_try_send(ExwordMachine *m, UsbPipe *p)
+{
+    UsbDev *u = m->usb;
+    int idx = usb_pipe_idx(u, p);
+
+    while (p->txcnt > 0 && p->in_req > 0 && (p->ctr & 3) == 1) {
+        usb_tx(m, 0x81, idx ? (p->cfg & 0xf) : 0, p->txq[p->txhead],
+               p->txql[p->txhead]);
+        p->txhead = (p->txhead + 1) % USB_RXQ;
+        p->txcnt--;
+        p->in_req--;
+        if (p->txcnt == 0) {
+            u->bempsts |= 1 << idx;
+        }
+    }
+    if (idx == 0 && u->ack_pending && p->txcnt == 0) {
+        u->ack_pending = false;
+        usb_tx(m, u->ack_stall ? 0x82 : 0x83, 0, NULL, 0);
+    }
+    usb_update_irq(m);
+}
+
+static void usb_dvst(ExwordMachine *m, int dvsq)
+{
+    UsbDev *u = m->usb;
+
+    u->dvsq = dvsq;
+    u->intsts0 |= UI_DVST;
+    usb_update_irq(m);
+}
+
+static void usb_setup(ExwordMachine *m, const uint8_t *s)
+{
+    UsbDev *u = m->usb;
+    UsbPipe *p = &u->pipe[0];
+    uint16_t val = s[2] | (s[3] << 8), leng = s[6] | (s[7] << 8);
+
+    u->usbreq = (s[1] << 8) | s[0];
+    u->usbval = val;
+    u->usbindx = s[4] | (s[5] << 8);
+    u->usbleng = leng;
+    p->rxcnt = p->rxhead = p->rxpos = 0;
+    p->txlen = 0; p->txcnt = p->txhead = 0; p->in_req = 0;
+    u->ccpl_done = false; u->ack_pending = false;
+    if (s[0] == 0x00 && s[1] == 0x05) {         /* SET_ADDRESS: in hardware */
+        u->usbaddr = val & 0x7f;
+        usb_dvst(m, val ? 2 : 1);
+        usb_tx(m, 0x83, 0, NULL, 0);
+        return;
+    }
+    p->ctr = (p->ctr & ~3) ;                    /* PID=NAK until firmware answers */
+    u->ctsq = leng == 0 ? 5 : ((s[0] & 0x80) ? 1 : 3);
+    u->intsts0 |= UI_VALID | UI_CTRT;
+    usb_update_irq(m);
+}
+
+static void usb_host_pkt(ExwordMachine *m, int type, const uint8_t *d, int n)
+{
+    UsbDev *u = m->usb;
+
+    switch (type) {
+    case 0x01:                                  /* bus reset */
+        u->usbaddr = 0;
+        if (u->syscfg & 0x10) {                 /* DPRPU: we are attached */
+            usb_dvst(m, 1);
+        }
+        break;
+    case 0x02:
+        if (n >= 8 && (u->syscfg & 0x10)) {
+            usb_setup(m, d);
+        }
+        break;
+    case 0x03:                                  /* OUT ep, data */
+        if (n >= 1) {
+            UsbPipe *p = usb_find_pipe(u, d[0], false);
+            int idx, l = MIN(n - 1, USB_PKT);
+            if (!p || p->rxcnt >= USB_RXQ) {
+                usb_tx(m, 0x82, d[0], NULL, 0);     /* nobody listens: STALL */
+                break;
+            }
+            idx = (p->rxhead + p->rxcnt) % USB_RXQ;
+            memcpy(p->rxq[idx], d + 1, l);
+            p->rxl[idx] = l;
+            if (p->rxcnt++ == 0) {
+                p->rxpos = 0;
+            }
+            u->brdysts |= 1 << usb_pipe_idx(u, p);
+            usb_update_irq(m);
+        }
+        break;
+    case 0x04:                                  /* IN request */
+        if (n >= 1) {
+            UsbPipe *p = usb_find_pipe(u, d[0], true);
+            if (!p) {
+                usb_tx(m, 0x82, d[0], NULL, 0);
+                break;
+            }
+            p->in_req++;
+            usb_try_send(m, p);
+        }
+        break;
+    }
+}
+
+static int usb_can_read(void *opaque) { return 1; }
+
+static void usb_rx(void *opaque, const uint8_t *buf, int size)
+{
+    ExwordMachine *m = opaque;
+    UsbDev *u = m->usb;
+    static uint8_t frame[3 + 1 + USB_PKT + 16];
+    static int have, need = 3;
+
+    for (int i = 0; i < size; i++) {
+        frame[have++] = buf[i];
+        if (have == 3) {
+            need = 3 + ((frame[1] << 8) | frame[2]);
+        }
+        if (have >= 3 && have == need) {
+            usb_host_pkt(m, frame[0], frame + 3, need - 3);
+            have = 0; need = 3;
+        }
+        if (have >= (int)sizeof(frame)) {
+            have = 0; need = 3;
+        }
+    }
+    (void)u;
+}
+
+static void usb_event(void *opaque, QEMUChrEvent ev)
+{
+    ExwordMachine *m = opaque;
+    UsbDev *u = m->usb;
+
+    if (ev == CHR_EVENT_OPENED || ev == CHR_EVENT_CLOSED) {
+        u->vbus = ev == CHR_EVENT_OPENED;
+        u->intsts0 |= UI_VBINT;
+        usb_update_irq(m);
+    }
+}
+
+static UsbPipe *usb_fifo_pipe(UsbDev *u, int port)
+{
+    return &u->pipe[u->fifosel[port] & 0xf];
+}
+
+static uint16_t usb_ctr_read(ExwordMachine *m, UsbPipe *p)
+{
+    UsbDev *u = m->usb;
+    int idx = usb_pipe_idx(u, p);
+    bool tx = idx ? !!(p->cfg & 0x10) : !!(u->fifosel[0] & 0x20);
+    uint16_t v = p->ctr & 0x7fff;
+
+    if (tx ? p->txcnt < USB_RXQ : p->rxcnt > 0) {
+        v |= 0x8000;                    /* BSTS */
+    }
+    return v;
+}
+
+static uint16_t usb_fifoctr_read(ExwordMachine *m, int port)
+{
+    UsbDev *u = m->usb;
+    UsbPipe *p = usb_fifo_pipe(u, port);
+    int idx = usb_pipe_idx(u, p);
+    bool tx = port == 0 && idx == 0 ? !!(u->fifosel[0] & 0x20) : (idx ? !!(p->cfg & 0x10) : false);
+    uint16_t v = 0;
+
+    if (tx) {
+        if (p->txcnt < USB_RXQ) {
+            v |= 0x2000;                /* FRDY: buffer free */
+        }
+        v |= p->txlen & 0xfff;
+    } else if (p->rxcnt > 0) {
+        v |= 0x2000 | ((p->rxl[p->rxhead] - p->rxpos) & 0xfff);
+    }
+    return v;
+}
+
+static void usb_commit(ExwordMachine *m, UsbPipe *p)
+{
+    int idx;
+
+    if (p->txcnt >= USB_RXQ) {
+        return;
+    }
+    idx = (p->txhead + p->txcnt) % USB_RXQ;
+    memcpy(p->txq[idx], p->tx, p->txlen);
+    p->txql[idx] = p->txlen;
+    p->txlen = 0;
+    p->txcnt++;
+    m->usb->bempsts &= ~(1 << usb_pipe_idx(m->usb, p));
+    usb_try_send(m, p);
+}
+
+static void usb_rx_pop(ExwordMachine *m, UsbPipe *p)
+{
+    UsbDev *u = m->usb;
+
+    p->rxhead = (p->rxhead + 1) % USB_RXQ;
+    p->rxcnt--;
+    p->rxpos = 0;
+    if (p->rxcnt) {
+        u->brdysts |= 1 << usb_pipe_idx(u, p);
+    }
+    usb_update_irq(m);
+}
+
+static uint64_t usb_fifo_read(ExwordMachine *m, int port, unsigned size)
+{
+    UsbDev *u = m->usb;
+    UsbPipe *p = usb_fifo_pipe(u, port);
+    bool big = u->fifosel[port] & 0x100;
+    uint64_t v = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        uint8_t b = 0;
+        if (p->rxcnt > 0 && p->rxpos < p->rxl[p->rxhead]) {
+            b = p->rxq[p->rxhead][p->rxpos++];
+        }
+        v |= (uint64_t)b << (big ? 8 * (size - 1 - i) : 8 * i);
+    }
+    if (p->rxcnt > 0 && p->rxpos >= p->rxl[p->rxhead]) {
+        usb_rx_pop(m, p);
+    }
+    return v;
+}
+
+static void usb_fifo_write(ExwordMachine *m, int port, uint64_t v, unsigned size)
+{
+    UsbDev *u = m->usb;
+    UsbPipe *p = usb_fifo_pipe(u, port);
+    bool big = u->fifosel[port] & 0x100;
+    int idx = usb_pipe_idx(u, p);
+    int maxp = idx ? (p->maxp & 0x7ff) : (u->dcpmaxp & 0x7f);
+
+    if (!maxp) {
+        maxp = 64;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        uint8_t b = v >> (big ? 8 * (size - 1 - i) : 8 * i);
+        if (p->txlen < USB_PKT) {
+            p->tx[p->txlen++] = b;
+        }
+    }
+    if (p->txlen >= maxp) {
+        usb_commit(m, p);                       /* full packet goes out by itself */
+    }
+}
+
+static uint64_t usb_read(void *opaque, hwaddr off, unsigned size)
+{
+    ExwordMachine *m = opaque;
+    UsbDev *u = m->usb;
+    uint16_t v = 0;
+
+    if (off >= 0x14 && off < 0x20) {
+        return usb_fifo_read(m, (off - 0x14) / 4, size);
+    }
+    switch (off) {
+    case 0x00: v = u->syscfg; break;
+    case 0x02: v = u->buswait; break;
+    case 0x04: v = (u->vbus && (u->syscfg & 0x10)) ? 1 : 0; break;
+    case 0x08: v = u->dvsq >= 1 ? 3 : 0; break;
+    case 0x20: v = u->fifosel[0]; break;
+    case 0x22: v = usb_fifoctr_read(m, 0); break;
+    case 0x28: v = u->fifosel[1]; break;
+    case 0x2a: v = usb_fifoctr_read(m, 1); break;
+    case 0x2c: v = u->fifosel[2]; break;
+    case 0x2e: v = usb_fifoctr_read(m, 2); break;
+    case 0x30: v = u->intenb0; break;
+    case 0x32: v = u->intenb1; break;
+    case 0x36: v = u->brdyenb; break;
+    case 0x38: v = u->nrdyenb; break;
+    case 0x3a: v = u->bempenb; break;
+    case 0x3c: v = u->sofcfg; break;
+    case 0x40:
+        v = u->intsts0 & (UI_VBINT | UI_DVST | UI_CTRT | UI_VALID);
+        v |= (u->vbus ? UI_VBSTS : 0) | (u->dvsq << 4) | u->ctsq;
+        if (u->bempsts & u->bempenb) { v |= UI_BEMP; }
+        if (u->nrdysts & u->nrdyenb) { v |= UI_NRDY; }
+        if (u->brdysts & u->brdyenb) { v |= UI_BRDY; }
+        break;
+    case 0x46: v = u->brdysts; break;
+    case 0x48: v = u->nrdysts; break;
+    case 0x4a: v = u->bempsts; break;
+    case 0x50: v = u->usbaddr; break;
+    case 0x54: v = u->usbreq; break;
+    case 0x56: v = u->usbval; break;
+    case 0x58: v = u->usbindx; break;
+    case 0x5a: v = u->usbleng; break;
+    case 0x5c: v = u->dcpcfg; break;
+    case 0x5e: v = u->dcpmaxp; break;
+    case 0x60: v = usb_ctr_read(m, &u->pipe[0]) | (u->ccpl_done ? 4 : 0); break;
+    case 0x64: v = u->pipesel; break;
+    case 0x68: v = u->pipesel ? u->pipe[u->pipesel & 0xf].cfg : 0; break;
+    case 0x6a: v = u->pipesel ? u->pipe[u->pipesel & 0xf].buf : 0; break;
+    case 0x6c: v = u->pipesel ? u->pipe[u->pipesel & 0xf].maxp : 0; break;
+    case 0x6e: v = u->pipesel ? u->pipe[u->pipesel & 0xf].peri : 0; break;
+    case 0x70 ... 0x80:
+        v = usb_ctr_read(m, &u->pipe[1 + (off - 0x70) / 2]);
+        break;
+    case 0xc2: v = u->reg_c2; break;
+    default:
+        return size == 1 ? u->latch[off & 0xff] : 0;
+    }
+    if (size == 1) {
+        return (off & 1) ? v & 0xff : v >> 8;
+    }
+    return v;
+}
+
+static void usb_pipe_ctr_write(ExwordMachine *m, UsbPipe *p, uint16_t v)
+{
+    uint16_t old = p->ctr;
+    int idx = usb_pipe_idx(m->usb, p);
+
+    if (v & 0x0200) {                           /* ACLRM: flush pipe buffers */
+        p->rxcnt = p->rxhead = p->rxpos = 0;
+        p->txlen = 0; p->txcnt = p->txhead = 0;
+        m->usb->brdysts &= ~(1 << idx);
+    }
+    p->ctr = (old & ~0x00c3) | (v & 0x0003);    /* PID kept, other bits are strobes */
+    if ((p->ctr & 3) == 1) {
+        usb_try_send(m, p);
+    }
+}
+
+static void usb_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    ExwordMachine *m = opaque;
+    UsbDev *u = m->usb;
+
+    if (off >= 0x14 && off < 0x20) {
+        usb_fifo_write(m, (off - 0x14) / 4, v, size);
+        return;
+    }
+    if (size == 1) {                            /* byte access: keep it simple */
+        u->latch[off & 0xff] = v;
+        return;
+    }
+    switch (off) {
+    case 0x00: u->syscfg = v; usb_update_irq(m); break;
+    case 0x02: u->buswait = v; break;
+    case 0x20: u->fifosel[0] = v; break;
+    case 0x22: {
+        UsbPipe *p = usb_fifo_pipe(u, 0);
+        if (v & 0x8000) { usb_commit(m, p); }
+        if (v & 0x4000) { p->txlen = 0; if (p->rxcnt) { usb_rx_pop(m, p); } }
+        break;
+    }
+    case 0x28: u->fifosel[1] = v; break;
+    case 0x2a: {
+        UsbPipe *p = usb_fifo_pipe(u, 1);
+        if (v & 0x8000) { usb_commit(m, p); }
+        if (v & 0x4000) { p->txlen = 0; if (p->rxcnt) { usb_rx_pop(m, p); } }
+        break;
+    }
+    case 0x2c: u->fifosel[2] = v; break;
+    case 0x2e: {
+        UsbPipe *p = usb_fifo_pipe(u, 2);
+        if (v & 0x8000) { usb_commit(m, p); }
+        if (v & 0x4000) { p->txlen = 0; if (p->rxcnt) { usb_rx_pop(m, p); } }
+        break;
+    }
+    case 0x30: u->intenb0 = v; usb_update_irq(m); break;
+    case 0x32: u->intenb1 = v; break;
+    case 0x36: u->brdyenb = v; usb_update_irq(m); break;
+    case 0x38: u->nrdyenb = v; break;
+    case 0x3a: u->bempenb = v; usb_update_irq(m); break;
+    case 0x3c: u->sofcfg = v; break;
+    case 0x40:                                  /* write 0 to clear */
+        u->intsts0 &= v | ~(UI_VBINT | UI_DVST | UI_CTRT | UI_VALID);
+        usb_update_irq(m);
+        break;
+    case 0x46: u->brdysts &= v; usb_update_irq(m); break;
+    case 0x48: u->nrdysts &= v; break;
+    case 0x4a: u->bempsts &= v; usb_update_irq(m); break;
+    case 0x5c: u->dcpcfg = v; break;
+    case 0x5e: u->dcpmaxp = v; break;
+    case 0x60:
+        usb_pipe_ctr_write(m, &u->pipe[0], v);
+        if ((v & 4) && !u->ccpl_done) {         /* CCPL: request finished */
+            UsbPipe *p = &u->pipe[0];
+            u->ccpl_done = true;
+            if ((u->usbreq & 0xff) == 0x00 && (u->usbreq >> 8) == 0x09 &&
+                (p->ctr & 3) == 1) {            /* SET_CONFIGURATION */
+                usb_dvst(m, u->usbval ? 3 : 2);
+            }
+            u->ack_stall = (p->ctr & 3) == 2;
+            if ((u->usbreq & 0x80) && u->usbleng && !u->ack_stall) {
+                u->ack_pending = true;          /* status stage after the data */
+            } else {
+                usb_tx(m, u->ack_stall ? 0x82 : 0x83, 0, NULL, 0);
+            }
+            usb_try_send(m, p);
+        }
+        break;
+    case 0x64: u->pipesel = v & 0xf; break;
+    case 0x68: if (u->pipesel) { u->pipe[u->pipesel].cfg = v; } break;
+    case 0x6a: if (u->pipesel) { u->pipe[u->pipesel].buf = v; } break;
+    case 0x6c: if (u->pipesel) { u->pipe[u->pipesel].maxp = v; } break;
+    case 0x6e: if (u->pipesel) { u->pipe[u->pipesel].peri = v; } break;
+    case 0x70 ... 0x80:
+        usb_pipe_ctr_write(m, &u->pipe[1 + (off - 0x70) / 2], v);
+        break;
+    case 0xc2: u->reg_c2 = v; break;
+    default: break;
+    }
+}
+
+static const MemoryRegionOps usb_ops = {
+    .read = usb_read, .write = usb_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1, .valid.max_access_size = 4,
+};
+
 static uint64_t unimp_read(void *opaque, hwaddr off, unsigned size)
 {
     ExwordMachine *m = opaque;
@@ -2058,6 +2816,7 @@ static void exword_reset(void *opaque)
     cpu_reset(m->cs);
     m->env->intc_handle = m;
     m->env->intc_vector_cb = exword_vector_cb;
+    m->env->btu.ctl[1] = BTU_SIGNATURE;
     if (m->have_kernel) {
         cpu_write_sr(m->env, 0x400000f0);   /* MD=1, BL=0, RB=0, IMASK=15 */
         m->env->pc = m->entry;
@@ -2072,8 +2831,8 @@ static void exword_init(MachineState *machine)
     gchar *romfile = NULL;
     int i;
     static const struct { hwaddr base; uint64_t size; const char *name; } lat[] = {
-        { 0x04410000, 0x30, "scif" }, { 0x044c0000, 0x30, "extclk" },
-        { 0x04520000, 0x100, "wdt" }, { 0x04d80000, 0x100, "usb" },
+        { 0x044c0000, 0x30, "extclk" },
+        { 0x04520000, 0x100, "wdt" }, 
         { 0xfe2ffc00, 0x400, "spu2-dsp0" }, { 0xfe3c0000, 0x300, "fsi" },
         { 0xfe3ffd00, 0x300, "spu2-dsp1" }, { 0xfec10000, 0x6000, "bsc" },
         { 0xff000040, 0x20, "cpu-ctl2" }, { 0x04150000, 0x100, "cpg" },
@@ -2155,6 +2914,28 @@ static void exword_init(MachineState *machine)
     add_io(m, &m->io_ext, &ext_ops, "exword.extirq", 0x04140000, 0x100, 5);
     add_io(m, &m->io_tmu, &tmu_ops, "exword.tmu", 0x04490000, 0x30, 5);
     add_io(m, &m->io_cmt, &cmt_ops, "exword.cmt", 0x044a0000, 0x100, 5);
+    add_io(m, &m->io_ubc, &ubc_ops, "exword.ubc", 0xff200000, 0x1000, 5);
+    add_io(m, &m->io_scif, &scif_ops, "exword.scif", 0x04410000, 0x30, 5);
+    add_io(m, &m->io_btu, &btu_ops, "exword.btu", 0x04170000, 0x20, 5);
+    m->scfsr = FS_TEND | FS_TDFE;
+    if (serial_hd(0)) {
+        qemu_chr_fe_init(&m->scif_chr, serial_hd(0), &error_abort);
+        qemu_chr_fe_set_handlers(&m->scif_chr, scif_can_read, scif_rx, NULL,
+                                 NULL, m, NULL, true);
+    }
+    m->usb = g_new0(UsbDev, 1);
+    add_io(m, &m->io_usb, &usb_ops, "exword.usb", 0x04d80000, 0x100, 5);
+    if (m->usb_chr_id) {
+        Chardev *c = qemu_chr_find(m->usb_chr_id);
+        if (!c) {
+            error_report("exword: usb chardev '%s' not found", m->usb_chr_id);
+            exit(1);
+        }
+        qemu_chr_fe_init(&m->usb_chr, c, &error_abort);
+        qemu_chr_fe_set_handlers(&m->usb_chr, usb_can_read, usb_rx, usb_event,
+                                 NULL, m, NULL, true);
+    }
+    m->env->btu_present = m->btu;
     add_io(m, &m->io_i2c, &i2c_ops, "exword.i2c", 0x04470000, 0x20, 5);
     add_io(m, &m->io_port, &port_ops, "exword.port", 0x04050000, 0x200, 5);
     add_io(m, &m->io_lcd, &lcd_ops, "exword.lcd", 0x14000000, 0x20, 5);
@@ -2247,6 +3028,27 @@ static void exword_set_rom(Object *obj, const char *v, Error **errp)
     EXWORD_MACHINE(obj)->rom = g_strdup(v);
 }
 
+static char *exword_get_usb(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->usb_chr_id);
+}
+
+static void exword_set_usb(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->usb_chr_id);
+    EXWORD_MACHINE(obj)->usb_chr_id = g_strdup(v);
+}
+
+static bool exword_get_btu(Object *obj, Error **errp)
+{
+    return EXWORD_MACHINE(obj)->btu;
+}
+
+static void exword_set_btu(Object *obj, bool v, Error **errp)
+{
+    EXWORD_MACHINE(obj)->btu = v;
+}
+
 static void exword_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -2259,6 +3061,12 @@ static void exword_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = mc->no_cdrom = mc->no_parallel = 1;
     object_class_property_add_str(oc, "dump", exword_get_dump, exword_set_dump);
     object_class_property_add_str(oc, "rom", exword_get_rom, exword_set_rom);
+    object_class_property_add_str(oc, "usbbridge", exword_get_usb, exword_set_usb);
+    object_class_property_set_description(oc, "usbbridge",
+        "Chardev id that carries the USB host bridge protocol");
+    object_class_property_add_bool(oc, "btu", exword_get_btu, exword_set_btu);
+    object_class_property_set_description(oc, "btu",
+        "Decode the SH-Mobile Java BTU hand-off instruction J_JP @Rn");
 }
 
 static const TypeInfo exword_type = {

@@ -87,6 +87,7 @@
 #define TB_FLAG_GUSA_SHIFT       4                      /* [11:4] */
 #define TB_FLAG_GUSA_EXCLUSIVE   (1 << 12)
 #define TB_FLAG_UNALIGN          (1 << 13)
+#define TB_FLAG_UBC              (1 << 14)              /* UBC channel armed */
 #define TB_FLAG_SR_FD            (1 << SR_FD)           /* 15 */
 #define TB_FLAG_FPSCR_PR         FPSCR_PR               /* 19 */
 #define TB_FLAG_FPSCR_SZ         FPSCR_SZ               /* 20 */
@@ -192,6 +193,25 @@ typedef struct CPUArchState {
     uint32_t lock_addr;
     uint32_t lock_value;
 
+    /* SH7305 User Break Controller (instruction-fetch breaks) */
+    struct SH4UBC {
+        uint32_t cbr[2], crr[2], car[2], camr[2];
+        uint32_t cdr1, cdmr1, cetr1;
+        uint32_t ccmfr, cbcr;
+        int post;               /* channel+1 whose PCB break is pending */
+        bool active;            /* some channel armed: TBs carry TB_FLAG_UBC */
+    } ubc;
+
+    /* SH-Mobile Java BTU (J_JP @Rn handoff), see target/sh4/btu.c */
+    struct SH4BTU {
+        uint32_t ctl[8];        /* 0xA4170000 config words, mirrored */
+        uint32_t jsp, jlocals, jpc; /* operand stack ptr, locals base, bytecode pc */
+        uint32_t jmask;         /* bit n set: bytecode class n handled by HW */
+        uint64_t ninsn;         /* bytecodes retired in hardware (stats) */
+        uint32_t last_op;       /* bytecode that caused last handback */
+        uint32_t nhand;         /* number of handoffs */
+    } btu;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -201,6 +221,7 @@ typedef struct CPUArchState {
     /* The features that we should emulate. See sh_features above.  */
     uint32_t features;
 
+    bool btu_present;           /* J_JP @Rn decodes (machine option btu=on) */
     void *intc_handle;
     int (*intc_vector_cb)(void *opaque, int imask);
     int in_sleep;               /* SR_BL ignored during sleep */

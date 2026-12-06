@@ -496,3 +496,54 @@ void helper_ftrv(CPUSH4State *env, uint32_t n)
         env->fregs[bank_vector + i] = r[i];
     }
 }
+
+/*
+ * SH7305 User Break Controller: instruction-fetch breaks.
+ *
+ * TBs translated while a channel is armed carry TB_FLAG_UBC and call this
+ * helper before every instruction.  A PCB=0 channel breaks before the
+ * instruction at CAR; a PCB=1 channel breaks after it, i.e. before the next
+ * instruction (after the delay slot when the match was a delayed branch).
+ * The exception is EXPEVT 0x1E0, vectored through DBR when CBCR.UBDE=1.
+ */
+#ifndef CONFIG_USER_ONLY
+static inline bool ubc_chan_armed(const struct SH4UBC *u, int ch)
+{
+    /* CE (bit0), BIE (CRR bit0), ID bit0 = instruction fetch */
+    return (u->cbr[ch] & 1) && (u->crr[ch] & 1) && ((u->cbr[ch] >> 4) & 1);
+}
+
+static inline bool ubc_chan_match(const struct SH4UBC *u, int ch, uint32_t pc)
+{
+    return ((pc ^ u->car[ch]) & ~u->camr[ch]) == 0;
+}
+#endif
+
+void helper_ubc_fetch(CPUSH4State *env, uint32_t pc, uint32_t in_slot)
+{
+#ifndef CONFIG_USER_ONLY
+    struct SH4UBC *u = &env->ubc;
+    int ch;
+
+    if (env->sr & (1u << SR_BL)) {
+        return;
+    }
+    if (u->post && !in_slot) {
+        ch = u->post - 1;
+        u->post = 0;
+        u->ccmfr |= 1u << ch;
+        raise_exception(env, 0x1e0, GETPC());
+    }
+    for (ch = 0; ch < 2; ch++) {
+        if (!ubc_chan_armed(u, ch) || !ubc_chan_match(u, ch, pc)) {
+            continue;
+        }
+        if (u->crr[ch] & 2) {           /* PCB: break after this insn */
+            u->post = ch + 1;
+        } else {
+            u->ccmfr |= 1u << ch;
+            raise_exception(env, 0x1e0, GETPC());
+        }
+    }
+#endif
+}

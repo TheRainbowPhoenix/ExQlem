@@ -138,6 +138,9 @@ void superh_cpu_do_interrupt(CPUState *cs)
         case 0x160:
             expname = "trapa";
             break;
+        case 0x1e0:
+            expname = "user_break";
+            break;
         default:
             expname = do_irq ? "interrupt" : "???";
             break;
@@ -173,6 +176,9 @@ void superh_cpu_do_interrupt(CPUState *cs)
         case 0x040:
         case 0x060:
             env->pc = env->vbr + 0x400;
+            break;
+        case 0x1e0: /* UBC user break: DBR when CBCR.UBDE, else VBR+0x100 */
+            env->pc = (env->ubc.cbcr & 1) ? env->dbr : env->vbr + 0x100;
             break;
         case 0x160:
             env->spc += 2; /* special case for TRAPA */

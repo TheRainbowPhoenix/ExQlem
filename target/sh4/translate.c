@@ -47,6 +47,7 @@ typedef struct DisasContext {
     uint16_t opcode;
 
     bool has_movcal;
+    bool btu;
 } DisasContext;
 
 #if defined(CONFIG_USER_ONLY)
@@ -1357,6 +1358,20 @@ static void _decode_opc(DisasContext * ctx)
         ctx->envflags |= TB_FLAG_DELAY_SLOT;
         ctx->delayed_pc = (uint32_t) - 1;
         return;
+    case 0x403b: /* J_JP @Rn: Java BTU handoff (SH-Mobile), model only */
+        if (!ctx->btu) {
+            goto do_illegal;
+        }
+        CHECK_NOT_DELAY_SLOT
+        {
+            TCGv npc = tcg_temp_new();
+            gen_save_cpu_state(ctx, true);
+            gen_helper_btu_jp(npc, tcg_env, REG(B11_8));
+            tcg_gen_mov_i32(REG(B11_8), npc);
+        }
+        tcg_gen_exit_tb(NULL, 0);
+        ctx->base.is_jmp = DISAS_NORETURN;
+        return;
     case 0x400b: /* jsr @Rn */
         CHECK_NOT_DELAY_SLOT
         tcg_gen_movi_i32(cpu_pr, ctx->base.pc_next + 4);
@@ -2200,6 +2215,7 @@ static void sh4_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
        so assume it is a dynamic branch.  */
     ctx->delayed_pc = -1; /* use delayed pc from env pointer */
     ctx->features = cpu_env(cs)->features;
+    ctx->btu = cpu_env(cs)->btu_present;
     ctx->has_movcal = (tbflags & TB_FLAG_PENDING_MOVCA);
     ctx->gbank = ((tbflags & (1 << SR_MD)) &&
                   (tbflags & (1 << SR_RB))) * 0x10;
@@ -2272,6 +2288,12 @@ static void sh4_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     }
 #endif
 
+    if (ctx->tbflags & TB_FLAG_UBC) {
+        /* UBC armed: per-instruction break check (see helper_ubc_fetch) */
+        gen_helper_ubc_fetch(tcg_env, tcg_constant_i32(ctx->base.pc_next),
+                             tcg_constant_i32((ctx->envflags &
+                                               TB_FLAG_DELAY_SLOT_MASK) != 0));
+    }
     ctx->opcode = translator_lduw(env, &ctx->base, ctx->base.pc_next);
     decode_opc(ctx);
     ctx->base.pc_next += 2;
