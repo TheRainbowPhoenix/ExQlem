@@ -204,7 +204,7 @@ typedef struct CPUArchState {
 
     /* SH-Mobile Java BTU (J_JP @Rn handoff), see target/sh4/btu.c */
     struct SH4BTU {
-        uint32_t ctl[8];        /* 0xA4170000 config words, mirrored */
+        uint32_t ctl[20];       /* 0xFF280000 register file, offset/4 */
         uint32_t jsp, jlocals, jpc; /* operand stack ptr, locals base, bytecode pc */
         uint32_t jmask;         /* bit n set: bytecode class n handled by HW */
         uint64_t ninsn;         /* bytecodes retired in hardware (stats) */

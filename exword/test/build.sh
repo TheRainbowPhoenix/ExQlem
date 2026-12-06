@@ -6,6 +6,7 @@ CC=${CC:-sh4-linux-gnu-gcc}
 FL="-mb -m4a-nofpu -O2 -ffreestanding -nostdlib -fno-pic -fno-builtin -Wall"
 for t in serial ubc btu usb; do
     extra=""; [ -f ${t}_asm.S ] && extra=${t}_asm.S
-    $CC $FL -o $t.elf crt0.S $t.c $extra -T ld.ld -static -nostartfiles -Wl,-m,shlelf_linux -Wl,-EB -Wl,-z,noexecstack -Wl,--no-warn-rwx-segments -lgcc
+    [ $t = btu ] && extra="btu_real/btu.c btu_real/btu_entry.S btu_real/probes.c"
+    $CC $FL -o $t.elf crt0.S exw_libc.c $t.c $extra -T ld.ld -static -nostartfiles -Wl,-m,shlelf_linux -Wl,-EB -Wl,-z,noexecstack -Wl,--no-warn-rwx-segments -lgcc
     echo "built $t.elf"
 done

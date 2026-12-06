@@ -1358,17 +1358,13 @@ static void _decode_opc(DisasContext * ctx)
         ctx->envflags |= TB_FLAG_DELAY_SLOT;
         ctx->delayed_pc = (uint32_t) - 1;
         return;
-    case 0x403b: /* J_JP @Rn: Java BTU handoff (SH-Mobile), model only */
+    case 0x403b: /* J_JP @Rn: Java BTU hand-off (SH7305), model */
         if (!ctx->btu) {
             goto do_illegal;
         }
         CHECK_NOT_DELAY_SLOT
-        {
-            TCGv npc = tcg_temp_new();
-            gen_save_cpu_state(ctx, true);
-            gen_helper_btu_jp(npc, tcg_env, REG(B11_8));
-            tcg_gen_mov_i32(REG(B11_8), npc);
-        }
+        gen_save_cpu_state(ctx, true);
+        gen_helper_btu_jp(tcg_env, REG(B11_8));
         tcg_gen_exit_tb(NULL, 0);
         ctx->base.is_jmp = DISAS_NORETURN;
         return;

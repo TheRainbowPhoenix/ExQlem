@@ -2091,8 +2091,8 @@ static const MemoryRegionOps ubc_ops = {
 };
 
 /* ------------------------------------------------------------------ */
-/* BTU register block at 0xa4170000 (registers as used by the A5407CA  */
-/* JBlend firmware; the unit itself is target/sh4/btu.c)               */
+/* BTU register block at 0xff280000 (SH7305, as driven by cpjvm-rs and */
+/* the exword btu.c driver); the unit itself is target/sh4/btu.c       */
 /* ------------------------------------------------------------------ */
 
 #define BTU_SIGNATURE 0x000edcba
@@ -2101,25 +2101,27 @@ static uint64_t btu_read(void *opaque, hwaddr off, unsigned size)
 {
     ExwordMachine *m = opaque;
 
-    return off < 0x20 ? m->env->btu.ctl[off / 4] : 0;
+    return off < 0x50 ? m->env->btu.ctl[off / 4] : 0;
 }
 
 static void btu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
     ExwordMachine *m = opaque;
+    uint32_t *ctl = m->env->btu.ctl;
 
-    if (off < 0x20 && off != 0x1c) {
-        if (off == 0x0c || off == 0x10 || off == 0x14) {
-            v &= 0xffff;                            /* 16-bit config words */
-        }
-        m->env->btu.ctl[off / 4] = v;
+    if (off >= 0x50) {
+        return;
+    }
+    ctl[off / 4] = v;
+    if (off == 0x18) {
+        ctl[7] = v;                              /* writing +18 reloads +1C */
     }
 }
 
 static const MemoryRegionOps btu_ops = {
     .read = btu_read, .write = btu_write,
     .endianness = DEVICE_BIG_ENDIAN,
-    .valid.min_access_size = 1, .valid.max_access_size = 4,
+    .valid.min_access_size = 4, .valid.max_access_size = 4,
 };
 
 /* ------------------------------------------------------------------ */
@@ -2916,7 +2918,7 @@ static void exword_init(MachineState *machine)
     add_io(m, &m->io_cmt, &cmt_ops, "exword.cmt", 0x044a0000, 0x100, 5);
     add_io(m, &m->io_ubc, &ubc_ops, "exword.ubc", 0xff200000, 0x1000, 5);
     add_io(m, &m->io_scif, &scif_ops, "exword.scif", 0x04410000, 0x30, 5);
-    add_io(m, &m->io_btu, &btu_ops, "exword.btu", 0x04170000, 0x20, 5);
+    add_io(m, &m->io_btu, &btu_ops, "exword.btu", 0xff280000, 0x100, 5);
     m->scfsr = FS_TEND | FS_TDFE;
     if (serial_hd(0)) {
         qemu_chr_fe_init(&m->scif_chr, serial_hd(0), &error_abort);
