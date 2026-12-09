@@ -97,51 +97,32 @@ jobs:
           path: ExQlem-linux-x86_64.tar.gz
           if-no-files-found: error
 
+      - name: Collect Ubuntu runtime libraries for Debian debugging
+        run: |
+          set -e
+          mkdir -p runtime-compat/lib runtime-compat/licenses
+          for soname in libjpeg.so.8 libslirp.so.0; do
+            source=$(ldconfig -p | awk -v lib="$soname" '$1 == lib && /x86-64/ {print $NF; exit}')
+            test -n "$source"
+            cp -L "$source" "runtime-compat/lib/$soname"
+          done
+          for pkg in libjpeg-turbo8 libslirp0; do
+            cp -L "/usr/share/doc/$pkg/copyright" "runtime-compat/licenses/$pkg.txt"
+          done
+          tar -czf ExQlem-linux-runtime-compat.tar.gz -C runtime-compat .
+
+      - name: Upload Linux runtime compatibility libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-linux-runtime-compat
+          path: ExQlem-linux-runtime-compat.tar.gz
+          if-no-files-found: error
+
       - name: "Verify machines (one binary, exword and classpad)"
         run: |
           ./build/qemu-system-sh4eb --version
           ./build/qemu-system-sh4eb -machine help | grep -w exword
           ./build/qemu-system-sh4eb -machine help | grep -w classpad
-
-      - name: Check hardware test serial completion parser
-        run: |
-          python3 -m py_compile exword/tools/cptest.py exword/tools/selftest.py exword/tools/pythonextra_test.py
-          python3 - <<'PY'
-          import sys
-          sys.path.insert(0, 'exword/tools')
-          from cptest import DONE, passed
-          line = b'CP DONE pass=0x00000008 fail=0x00000000\r\n'
-          assert all(not DONE.search(line[:i]) for i in range(len(line)))
-          assert DONE.search(line)
-          assert passed(line.decode())
-          assert not passed('CP DONE')
-          assert not passed(line.decode().replace('fail=0x00000000', 'fail=0x00000001'))
-          assert not passed('FAIL example\n' + line.decode())
-          print('Complete serial record regression passed')
-          PY
-
-      - name: Install self-test host tools
-        run: sudo apt-get install -y dosfstools mtools
-
-      - name: Build bare-metal self-tests (gint SH toolchain)
-        run: |
-          docker pull ghcr.io/therainbowphoenix/gint-docker:main
-          docker run --rm \
-            --user "$(id -u):$(id -g)" \
-            --mount "type=bind,source=$PWD/exword/test,target=/workspace" \
-            --workdir /workspace \
-            --env SH_CC=sh-elf-gcc \
-            --entrypoint /bin/sh \
-            ghcr.io/therainbowphoenix/gint-docker:main \
-            -ec 'sh-elf-gcc --version; sh build.sh; sh-elf-readelf -h serial.elf'
-
-      - name: Self-tests (exword)
-        run: python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb
-
-      - name: Self-tests (classpad)
-        run: |
-          python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb --machine classpad
-          python3 exword/tools/cptest.py --qemu build/qemu-system-sh4eb
 
       - name: Upload Linux diagnostics
         if: failure()
@@ -456,6 +437,152 @@ jobs:
             build/meson-logs/meson-log.txt
             build/windows-smoke/
           if-no-files-found: ignore
+
+  prepare-sh-tests:
+    name: Cache bare-metal SH test ELFs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SH_IMAGE: ghcr.io/therainbowphoenix/gint-docker@sha256:9f358bfc47ee95cfd8ee973aabdd641d995ca4bdd1324c92dc1bd87c78d8661e
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore compiled SH tests
+        id: sh-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/sh-selftests
+          key: exqlem-sh-elf-v1-${{ hashFiles('exword/test/**/*.c', 'exword/test/**/*.h', 'exword/test/**/*.S', 'exword/test/**/*.ld', 'exword/test/build.sh') }}-9f358bfc47ee95cfd8ee973aabdd641d995ca4bdd1324c92dc1bd87c78d8661e
+
+      - name: Compile SH tests only on cache miss
+        if: steps.sh-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          docker pull "$SH_IMAGE"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD/exword/test,target=/workspace" \
+            --workdir /workspace \
+            --env SH_CC=sh-elf-gcc \
+            --entrypoint /bin/sh "$SH_IMAGE" \
+            -ec 'sh-elf-gcc --version; sh build.sh; sh-elf-readelf -h serial.elf'
+          mkdir -p .cache/sh-selftests
+          for t in serial ubc btu usb sd nor fat norfl nand cp; do
+            cp "exword/test/$t.elf" .cache/sh-selftests/
+          done
+
+      - name: Verify all cached ELFs are big-endian SH executables
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          for name in 'serial ubc btu usb sd nor fat norfl nand cp'.split():
+              p = Path('.cache/sh-selftests') / (name + '.elf')
+              d = p.read_bytes()
+              assert d[:6] == b'\x7fELF\x01\x02', p
+              assert struct.unpack_from('>HH', d, 16) == (2, 42), p
+              print(p, len(d), 'bytes')
+          PY
+
+      - name: Save compiled SH tests
+        if: steps.sh-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/sh-selftests
+          key: ${{ steps.sh-cache.outputs.cache-primary-key }}
+
+      - name: Upload shared SH test ELFs
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-SH-baremetal-tests
+          path: .cache/sh-selftests/*.elf
+          if-no-files-found: error
+
+  baremetal-linux:
+    name: Linux bare-metal hardware tests
+    needs: [build-linux, prepare-sh-tests]
+    if: ${{ !cancelled() && needs.prepare-sh-tests.result == 'success' && needs.build-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-SH-baremetal-tests
+          path: exword/test
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-linux-x86_64
+          path: artifacts/exqlem
+      - name: Install runtime and filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libslirp0 libjpeg-turbo8 libgtk-3-0t64 libepoxy0 libpixman-1-0 dosfstools mtools
+          tar -xzf artifacts/exqlem/ExQlem-linux-x86_64.tar.gz -C artifacts/exqlem
+
+      - name: Check hardware test serial completion parser
+        run: |
+          python3 -m py_compile exword/tools/cptest.py exword/tools/selftest.py exword/tools/pythonextra_test.py
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'exword/tools')
+          from cptest import DONE, passed
+          line = b'CP DONE pass=0x00000008 fail=0x00000000\r\n'
+          assert all(not DONE.search(line[:i]) for i in range(len(line)))
+          assert DONE.search(line)
+          assert passed(line.decode())
+          assert not passed('CP DONE')
+          assert not passed(line.decode().replace('fail=0x00000000', 'fail=0x00000001'))
+          assert not passed('FAIL example\n' + line.decode())
+          print('Complete serial record regression passed')
+          PY
+
+      - name: Self-tests (exword)
+        run: python3 exword/tools/selftest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb
+
+      - name: Self-tests (classpad)
+        run: |
+          python3 exword/tools/selftest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine classpad
+          python3 exword/tools/cptest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb
+
+  baremetal-windows:
+    name: Windows bare-metal hardware tests
+    needs: [build-windows, prepare-sh-tests]
+    if: ${{ !cancelled() && needs.prepare-sh-tests.result == 'success' && needs.build-windows.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-SH-baremetal-tests
+          path: exword/test
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-windows-x86_64
+          path: artifacts/exqlem
+      - name: Unpack native Windows emulator
+        shell: pwsh
+        run: Expand-Archive artifacts/exqlem/ExQlem-windows-x86_64.zip -DestinationPath artifacts/exqlem
+      - name: Self-tests (exword)
+        shell: pwsh
+        run: |
+          $qemu = 'artifacts/exqlem/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe'
+          python exword/tools/selftest.py --qemu $qemu serial ubc btu usb sd nor norfl nand
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Self-tests (classpad)
+        shell: pwsh
+        run: |
+          $qemu = 'artifacts/exqlem/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe'
+          python exword/tools/selftest.py --qemu $qemu --machine classpad serial ubc btu sd norfl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python exword/tools/cptest.py --qemu $qemu
 
   pythonextra-native:
     name: PythonExtra native ClassPad integration

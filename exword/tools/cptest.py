@@ -13,12 +13,14 @@ def free_port():
     s = socket.socket(); s.bind(('127.0.0.1', 0)); p = s.getsockname()[1]; s.close(); return p
 
 class Qmp:
-    def __init__(self, path):
+    def __init__(self, port):
         for _ in range(100):
             try:
-                self.s = socket.socket(socket.AF_UNIX); self.s.connect(path); break
+                self.s = socket.create_connection(('127.0.0.1', port), timeout=5); break
             except OSError:
-                self.s.close(); time.sleep(0.1)
+                time.sleep(0.1)
+        else:
+            raise RuntimeError('cannot connect to QMP')
         self.f = self.s.makefile('rwb'); self.f.readline(); self.cmd('qmp_capabilities')
     def cmd(self, name, **args):
         self.f.write(json.dumps({'execute': name, 'arguments': args}).encode() + b'\n'); self.f.flush()
@@ -38,16 +40,16 @@ def passed(log):
     return 'CP DONE pass=0x00000008 fail=0x00000000' in log.splitlines() and 'FAIL' not in log
 
 def run(qemu, opts):
-    tmp = tempfile.mkdtemp(); sock = os.path.join(tmp, 'q'); port = free_port()
+    tmp = tempfile.mkdtemp(); qmp_port = free_port(); port = free_port()
     p = subprocess.Popen([qemu, '-machine', 'classpad' + opts, '-display', 'none', '-monitor', 'none',
-                          '-kernel', ELF, '-qmp', f'unix:{sock},server=on,wait=off',
+                          '-kernel', ELF, '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off',
                           '-serial', f'tcp:127.0.0.1:{port},server=on,wait=on'], stderr=subprocess.PIPE)
     ser = None
     for _ in range(100):
         try: ser = socket.create_connection(('127.0.0.1', port)); break
         except OSError: time.sleep(0.1)
     ser.settimeout(0.2)
-    q = Qmp(sock); out = b''; stage = 0; t0 = time.time()
+    q = Qmp(qmp_port); out = b''; stage = 0; t0 = time.time()
     while time.time() - t0 < 60:
         try:
             d = ser.recv(4096)
@@ -80,6 +82,7 @@ def px(img, x, y):
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--qemu', default=os.environ.get('QEMU', 'qemu-system-sh4eb'))
     a = ap.parse_args(); bad = 0
+    if os.path.isfile(a.qemu): a.qemu = os.path.abspath(a.qemu)
     log, img = run(a.qemu, '')
     print('===== classpad (LCD controller)'); print(log.strip())
     ok = passed(log)
