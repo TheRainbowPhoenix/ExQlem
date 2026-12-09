@@ -103,6 +103,23 @@ jobs:
           ./build/qemu-system-sh4eb -machine help | grep -w exword
           ./build/qemu-system-sh4eb -machine help | grep -w classpad
 
+      - name: Check hardware test serial completion parser
+        run: |
+          python3 -m py_compile exword/tools/cptest.py exword/tools/selftest.py exword/tools/pythonextra_test.py
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'exword/tools')
+          from cptest import DONE, passed
+          line = b'CP DONE pass=0x00000008 fail=0x00000000\r\n'
+          assert all(not DONE.search(line[:i]) for i in range(len(line)))
+          assert DONE.search(line)
+          assert passed(line.decode())
+          assert not passed('CP DONE')
+          assert not passed(line.decode().replace('fail=0x00000000', 'fail=0x00000001'))
+          assert not passed('FAIL example\n' + line.decode())
+          print('Complete serial record regression passed')
+          PY
+
       - name: Install self-test host tools
         run: sudo apt-get install -y dosfstools mtools
 
