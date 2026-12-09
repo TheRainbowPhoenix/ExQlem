@@ -1,7 +1,9 @@
 /* tiny bare-metal helpers for the exword machine (SH7305, big endian) */
 #ifndef EXW_H
 #define EXW_H
-typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
+#include <stdint.h>
+/* Use the same exact types as nkshim/util.h and the BTU driver. */
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
 
 #define SCSMR  (*(volatile u16 *)0xa4410000)
 #define SCBRR  (*(volatile u8  *)0xa4410004)

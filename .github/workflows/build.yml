@@ -167,7 +167,8 @@ jobs:
             mingw-w64-x86_64-glib2
             mingw-w64-x86_64-pixman
             mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-sdl2-compat
+            mingw-w64-x86_64-sdl3
             mingw-w64-x86_64-meson
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-pkgconf
@@ -241,6 +242,16 @@ jobs:
           queue = list(bindir.glob('*.exe')) + list(bindir.glob('*.dll'))
           assert (bindir / 'qemu-system-sh4eb.exe').is_file(), 'Missing emulator'
           assert (bindir / 'qemu-system-sh4ebw.exe').is_file(), 'Missing GUI emulator'
+          # sdl2-compat loads SDL3.dll via LoadLibrary, not a PE import.
+          # Seed the recursive dependency scan with this runtime dependency.
+          for name in ('SDL2.dll', 'SDL3.dll'):
+              source = available.get(name.lower())
+              if source is None:
+                  raise RuntimeError(f'Missing required SDL runtime: {name}')
+              destination = bindir / source.name
+              shutil.copy2(source, destination)
+              queue.append(destination)
+              print(f'Bundled SDL runtime: {source.name}')
           seen = {p.name.lower() for p in queue}
           while queue:
               binary = queue.pop()
