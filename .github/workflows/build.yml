@@ -283,7 +283,7 @@ jobs:
           git rev-parse HEAD > dist/ExQlem-windows-x86_64/SOURCE_COMMIT
 
       - name: Verify packaged emulator without MSYS2 on PATH
-        shell: pwsh
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -Command ". '{0}'"
         timeout-minutes: 3
         run: |
           $ErrorActionPreference = 'Stop'
@@ -308,20 +308,45 @@ jobs:
             $stdout = Join-Path $logDir "$Name.stdout.txt"
             $stderr = Join-Path $logDir "$Name.stderr.txt"
             Write-Host "Running $qemu $($Arguments -join ' ')"
-            $process = Start-Process -FilePath $qemu -ArgumentList $Arguments -WorkingDirectory (Split-Path $qemu) -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-            $finished = $process.WaitForExit(30000)
-            if (-not $finished) {
-              try { $process.Kill($true) } catch { if (-not $process.HasExited) { throw } }
-              $process.WaitForExit()
+            # Do not inherit the runner's console or interactive stdin.
+            $info = [System.Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = $qemu
+            $info.WorkingDirectory = Split-Path $qemu
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.RedirectStandardInput = $true
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+            $process = [System.Diagnostics.Process]::new()
+            $process.StartInfo = $info
+            try {
+              if (-not $process.Start()) { throw "Unable to start QEMU $Name" }
+              $process.StandardInput.Close()
+              # Drain both pipes concurrently so output cannot block the child.
+              $outTask = $process.StandardOutput.ReadToEndAsync()
+              $errTask = $process.StandardError.ReadToEndAsync()
+              $finished = $process.WaitForExit(30000)
+              if (-not $finished) {
+                try { $process.Kill($true) } catch { if (-not $process.HasExited) { throw } }
+                if (-not $process.WaitForExit(5000)) { throw "Unable to terminate QEMU $Name" }
+              }
+              $drained = [System.Threading.Tasks.Task]::WaitAll(
+                [System.Threading.Tasks.Task[]]@($outTask, $errTask), 5000)
+              if ($outTask.IsCompletedSuccessfully) { [IO.File]::WriteAllText($stdout, $outTask.Result) }
+              if ($errTask.IsCompletedSuccessfully) { [IO.File]::WriteAllText($stderr, $errTask.Result) }
+              if (Test-Path $stdout) { Get-Content $stdout | ForEach-Object { Write-Host $_ } }
+              if (Test-Path $stderr) { Get-Content $stderr | ForEach-Object { Write-Host $_ } }
+              if (-not $finished) { throw "QEMU $Name timed out after 30 seconds with stdin closed" }
+              if (-not $drained) { throw "QEMU $Name output pipes did not close" }
+              if ($process.ExitCode -ne 0) {
+                throw "QEMU $Name failed with exit code $($process.ExitCode) (0x$($process.ExitCode.ToString('X8')))"
+              }
+              Write-Host "QEMU $Name exited successfully"
+              return @(Get-Content $stdout)
+            } finally {
+              $process.Dispose()
             }
-            $output = @(Get-Content $stdout)
-            $output | ForEach-Object { Write-Host $_ }
-            Get-Content $stderr | ForEach-Object { Write-Host $_ }
-            if (-not $finished) { throw "QEMU $Name timed out after 30 seconds" }
-            if ($process.ExitCode -ne 0) {
-              throw "QEMU $Name failed with exit code $($process.ExitCode) (0x$($process.ExitCode.ToString('X8')))"
-            }
-            return $output
           }
 
           $version = Invoke-QemuCheck -Name version -Arguments @('--version')
