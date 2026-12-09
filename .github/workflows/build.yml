@@ -90,13 +90,20 @@ jobs:
           ./build/qemu-system-sh4eb -machine help | grep -w exword
           ./build/qemu-system-sh4eb -machine help | grep -w classpad
 
-      - name: Install SH4 cross compiler and test tools
-        run: |
-          sudo apt-get install -y gcc-sh4-linux-gnu binutils-sh4-linux-gnu \
-            dosfstools mtools
+      - name: Install self-test host tools
+        run: sudo apt-get install -y dosfstools mtools
 
-      - name: Build bare-metal self-tests
-        run: sh exword/test/build.sh
+      - name: Build bare-metal self-tests (gint SH toolchain)
+        run: |
+          docker pull ghcr.io/therainbowphoenix/gint-docker:main
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD/exword/test,target=/workspace" \
+            --workdir /workspace \
+            --env SH_CC=sh-elf-gcc \
+            --entrypoint /bin/sh \
+            ghcr.io/therainbowphoenix/gint-docker:main \
+            -ec 'sh-elf-gcc --version; sh build.sh; sh-elf-readelf -h serial.elf'
 
       - name: Self-tests (exword)
         run: python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb
@@ -277,17 +284,52 @@ jobs:
 
       - name: Verify packaged emulator without MSYS2 on PATH
         shell: pwsh
+        timeout-minutes: 3
         run: |
+          $ErrorActionPreference = 'Stop'
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $qemu = (Resolve-Path 'dist/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe').Path
-          & $qemu --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $machines = & $qemu -machine help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $logDir = Join-Path $PWD 'build/windows-smoke'
+          New-Item -ItemType Directory -Force $logDir | Out-Null
+
+          # Prevent Windows loader/crash dialogs from blocking a CI process.
+          # Child processes inherit the parent's error mode.
+          Add-Type -TypeDefinition @'
+          using System.Runtime.InteropServices;
+          public static class WindowsErrorMode {
+              [DllImport("kernel32.dll")]
+              public static extern uint SetErrorMode(uint mode);
+          }
+          '@
+          [void][WindowsErrorMode]::SetErrorMode(0x8003)
+
+          function Invoke-QemuCheck {
+            param([string]$Name, [string[]]$Arguments)
+            $stdout = Join-Path $logDir "$Name.stdout.txt"
+            $stderr = Join-Path $logDir "$Name.stderr.txt"
+            Write-Host "Running $qemu $($Arguments -join ' ')"
+            $process = Start-Process -FilePath $qemu -ArgumentList $Arguments -WorkingDirectory (Split-Path $qemu) -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $finished = $process.WaitForExit(30000)
+            if (-not $finished) {
+              try { $process.Kill($true) } catch { if (-not $process.HasExited) { throw } }
+              $process.WaitForExit()
+            }
+            $output = @(Get-Content $stdout)
+            $output | ForEach-Object { Write-Host $_ }
+            Get-Content $stderr | ForEach-Object { Write-Host $_ }
+            if (-not $finished) { throw "QEMU $Name timed out after 30 seconds" }
+            if ($process.ExitCode -ne 0) {
+              throw "QEMU $Name failed with exit code $($process.ExitCode) (0x$($process.ExitCode.ToString('X8')))"
+            }
+            return $output
+          }
+
+          $version = Invoke-QemuCheck -Name version -Arguments @('--version')
+          if (-not ($version -match 'QEMU emulator version')) { throw 'QEMU version output missing' }
+          $machines = Invoke-QemuCheck -Name machines -Arguments @('-machine', 'help')
           if (-not ($machines -match '^exword\s')) { throw 'EX-word machine not registered' }
           if (-not ($machines -match '^classpad\s')) { throw 'ClassPad machine not registered' }
-          $displays = & $qemu -display help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $displays = Invoke-QemuCheck -Name displays -Arguments @('-display', 'help')
           if (-not ($displays -match '^\s*sdl\s*$')) { throw 'SDL display not registered' }
 
       - name: Archive Windows distribution
@@ -315,4 +357,5 @@ jobs:
             build/config.log
             build/config-host.mak
             build/meson-logs/meson-log.txt
+            build/windows-smoke/
           if-no-files-found: ignore
