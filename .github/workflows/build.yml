@@ -499,6 +499,7 @@ jobs:
           name: ExQlem-SH-baremetal-tests
           path: .cache/sh-selftests/*.elf
           if-no-files-found: error
+          include-hidden-files: true
 
   baremetal-linux:
     name: Linux bare-metal hardware tests
