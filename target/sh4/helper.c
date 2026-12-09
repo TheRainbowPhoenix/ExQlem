@@ -60,6 +60,7 @@ void superh_cpu_do_interrupt(CPUState *cs)
     CPUSH4State *env = cpu_env(cs);
     int do_irq = cs->interrupt_request & CPU_INTERRUPT_HARD;
     int do_exp, irq_vector = cs->exception_index;
+    bool was_sleep;
 
     /* prioritize exceptions over interrupts */
 
@@ -81,12 +82,15 @@ void superh_cpu_do_interrupt(CPUState *cs)
             return; /* masked */
         }
     }
+    was_sleep = env->in_sleep;
     env->in_sleep = 0;
 
     if (do_irq) {
         if (env->intc_vector_cb) {
+            /* bit 8: the CPU was woken from SLEEP (see exword_vector_cb) */
             irq_vector = env->intc_vector_cb(env->intc_handle,
-                                             (env->sr >> 4) & 0xf);
+                                             ((env->sr >> 4) & 0xf) |
+                                             (was_sleep ? 0x100 : 0));
         } else {
             irq_vector = sh_intc_get_pending_vector(env->intc_handle,
                                                     (env->sr >> 4) & 0xf);

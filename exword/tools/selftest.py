@@ -11,9 +11,9 @@ TEST = os.path.join(HERE, '..', 'test')
 def free_port():
     s = socket.socket(); s.bind(('127.0.0.1', 0)); p = s.getsockname()[1]; s.close(); return p
 
-def run(qemu, name, machine_opts='', send=None, timeout=60):
+def run(qemu, name, machine_opts='', send=None, timeout=60, machine='exword'):
     port = free_port()
-    cmd = [qemu, '-machine', 'exword' + machine_opts, '-display', 'none', '-monitor', 'none',
+    cmd = [qemu, '-machine', machine + machine_opts, '-display', 'none', '-monitor', 'none',
            '-kernel', os.path.join(TEST, name + '.elf'),
            '-serial', f'tcp:127.0.0.1:{port},server=on,wait=on']
     p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
@@ -49,8 +49,13 @@ def run(qemu, name, machine_opts='', send=None, timeout=60):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default=os.environ.get('QEMU', 'qemu-system-sh4eb'))
-    ap.add_argument('tests', nargs='*', default=['serial', 'ubc', 'btu', 'usb'])
+    ap.add_argument('--machine', default='exword', choices=['exword', 'classpad'],
+                    help='machine to test; classpad runs the machine-independent subset')
+    ap.add_argument('tests', nargs='*')
     a = ap.parse_args()
+    if not a.tests:
+        a.tests = (['serial', 'ubc', 'btu', 'sd', 'fat', 'norfl'] if a.machine == 'classpad' else
+                   ['serial', 'ubc', 'btu', 'usb', 'sd', 'nor', 'fat', 'norfl', 'nand'])
     bad = 0
     for t in a.tests:
         if t == 'usb':
@@ -59,13 +64,71 @@ def main():
             print('===== usb'); print(r.stdout.strip()); bad += r.returncode != 0
             continue
         opts = ',btu=on' if t == 'btu' else ''
-        out = run(a.qemu, t, opts, send=b'abcd' if t == 'serial' else None)
+        if t == 'nor':
+            img = '/tmp/exword-nortest.img'
+            with open(img, 'wb') as f:
+                f.write(b'\xff' * 0x1000 + b'\x12\x34' + b'\xff' * (32 * 1024 * 1024 - 0x1002))
+            opts = f',nor={img},nor-size=32'
+        if t == 'norfl':
+            img = '/tmp/exword-norfl.img'
+            with open(img, 'wb') as f:
+                f.write(b'\xff' * (64 * 1024 * 1024))
+            opts = f',nor={img},nor-size=64'
+        if t == 'nand':
+            import struct
+            img = '/tmp/exword-nand.img'
+            buf = bytearray(b'\xff' * (64 * 64 * 2112))
+            main = struct.pack('>128I', *[(0x05060708 if i == 0 else 0xa5a5a5a5 - 5 if i == 127 else 0x01010101 * i % 2**32) for i in range(128)])
+            spare = struct.pack('>4I', 0xdeadbe05, 0x11111111, 0x22222222, 0x0badf00d)
+            buf[5 * 528:5 * 528 + 528] = main + spare
+            open(img, 'wb').write(buf)
+            opts = f',nand={img},nand-class=5,nand-spb=256'
+        if t == 'sd':
+            img = '/tmp/exword-sdtest.img'
+            with open(img, 'wb') as f:
+                for lba in range(16384):
+                    blk = bytearray([lba & 0xff] * 256 + [(lba & 0xff) ^ 0xff] * 256)
+                    if lba == 0: blk[510:512] = b'\x55\xaa'
+                    f.write(blk)
+            opts = f',sd={img}'
+        if t == 'fat':
+            import shutil, random
+            if not (shutil.which('mkfs.fat') and shutil.which('mcopy')):
+                print('===== fat\nskipped (needs dosfstools + mtools)'); continue
+            img = '/tmp/exword-fat.img'
+            rnd = random.Random(7)
+            payload = bytes(rnd.randrange(256) for _ in range(150000))
+            for n, d in (('UPDADN3.BIN', payload), ('T.TXT', b'hello\n')):
+                open('/tmp/' + n, 'wb').write(d)
+            subprocess.run(['dd', 'if=/dev/zero', 'of=' + img, 'bs=1M', 'count=32', 'status=none'], check=True)
+            subprocess.run(['mkfs.fat', '-F', '16', '-n', 'EXWORD', img], check=True, capture_output=True)
+            subprocess.run(['mcopy', '-i', img, '/tmp/UPDADN3.BIN', '/tmp/T.TXT', '::'], check=True)
+            opts = f',sd={img},sd-ro=on'
+            h = 0
+            for b in payload: h = (((h << 5) | (h >> 27)) & 0xffffffff) ^ b
+            want = 'sum=%08x' % h
+        out = run(a.qemu, t, opts, send=b'abcd' if t == 'serial' else None, machine=a.machine)
         print(f'===== {t}'); print(out.strip())
         ok = 'DONE' in out
         if t == 'serial':
             ok = ok and 'SCIF READY' in out and 'bcde' in out
         else:
             ok = ok and 'FAIL' not in out and 'fail=0x00000000' in out
+        if t == 'fat' and ok:
+            ok = want in out.replace('0x', '')
+            print('file checksum matches' if ok else 'file checksum MISMATCH (want ' + want + ')')
+        if t == 'nor' and ok:
+            d = open(img, 'rb').read()
+            ok = d[0x1a20002:0x1a20004] == b'\x13\x57' and d[0x1a20000:0x1a20002] == b'\xff\xff' and d[0x1000:0x1002] == b'\x12\x34'
+            print('nor image persisted' if ok else 'nor image NOT persisted')
+        if t == 'nand' and ok:
+            d = open(img, 'rb').read()
+            ok = d[256 * 528:256 * 528 + 528] == b'\xff' * 528 and d[5 * 528:5 * 528 + 4] == b'\x05\x06\x07\x08'
+            print('nand image erased/preserved' if ok else 'nand image state WRONG')
+        if t == 'sd' and ok:
+            d = open(img, 'rb').read()
+            ok = d[20*512] == 7 and d[30*512] == 0xa0 and d[31*512] == 0xa0 ^ (512 & 0xff)
+            print('image written back' if ok else 'image NOT updated')
         print(f'-> {"OK" if ok else "FAILED"}'); bad += not ok
     sys.exit(1 if bad else 0)
 

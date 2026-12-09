@@ -82,6 +82,9 @@ struct PFlashCFI02 {
     int bypass;
     int ro;
     uint8_t cmd;
+    uint8_t wb_state;          /* write-to-buffer: 0 off, 1 data, 2 confirm */
+    uint32_t wb_left;
+    uint64_t wb_last;
     uint8_t status;
     /* FIXME: implement array device properties */
     uint16_t ident0;
@@ -438,6 +441,34 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
 
     trace_pflash_io_write(pfl->name, offset, width, value, pfl->wcycle);
     cmd = value;
+    if (pfl->wb_state) {
+        /* AMD "write to buffer" (0x25): count, N data words, 0x29 confirm */
+        if (pfl->wb_state == 1) {
+            hwaddr o = offset & (pfl->chip_len - 1);
+
+            if (!pfl->ro) {
+                uint8_t *q = (uint8_t *)pfl->storage + o;
+                uint64_t cur = pfl->be ? ldn_be_p(q, width) : ldn_le_p(q, width);
+
+                if (pfl->be) {
+                    stn_be_p(q, width, cur & value);
+                } else {
+                    stn_le_p(q, width, cur & value);
+                }
+                pflash_update(pfl, o, width);
+            }
+            pfl->wb_last = value;
+            if (--pfl->wb_left == 0) {
+                pfl->wb_state = 2;
+            }
+            return;
+        }
+        pfl->wb_state = 0;
+        if (cmd == 0x29) {
+            set_dq7(pfl, ~pfl->wb_last);
+        }
+        goto reset_flash;
+    }
     if (pfl->cmd != 0xA0) {
         /* Reset does nothing during chip erase and sector erase. */
         if (cmd == 0xF0 && pfl->cmd != 0x10 && pfl->cmd != 0x30) {
@@ -513,7 +544,7 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     case 2:
         /* We finished an unlock sequence */
-        if (!pfl->bypass && boff != pfl->unlock_addr0) {
+        if (!pfl->bypass && boff != pfl->unlock_addr0 && cmd != 0x25) {
             trace_pflash_write_failed(pfl->name, boff, cmd);
             goto reset_flash;
         }
@@ -524,6 +555,7 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
         case 0x80: /* Erase */
         case 0x90: /* Autoselect */
         case 0xA0: /* Program */
+        case 0x25: /* Write to buffer */
             pfl->cmd = cmd;
             trace_pflash_write_start(pfl->name, cmd);
             break;
@@ -567,6 +599,10 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
             if (pfl->bypass)
                 goto do_bypass;
             goto reset_flash;
+        case 0x25: /* Write to buffer: word count - 1 */
+            pfl->wb_left = (value & 0x3f) + 1;
+            pfl->wb_state = 1;
+            return;
         case 0x90: /* Autoselect */
             if (pfl->bypass && cmd == 0x00) {
                 /* Unlock bypass reset */

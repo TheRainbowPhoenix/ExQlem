@@ -84,10 +84,27 @@ jobs:
           path: .ccache
           key: exqlem-ccache-linux-x86_64-qemu-10.1.0-${{ github.sha }}
 
-      - name: Verify EX-word machine
+      - name: "Verify machines (one binary, exword and classpad)"
         run: |
           ./build/qemu-system-sh4eb --version
           ./build/qemu-system-sh4eb -machine help | grep -w exword
+          ./build/qemu-system-sh4eb -machine help | grep -w classpad
+
+      - name: Install SH4 cross compiler and test tools
+        run: |
+          sudo apt-get install -y gcc-sh4-linux-gnu binutils-sh4-linux-gnu \
+            dosfstools mtools
+
+      - name: Build bare-metal self-tests
+        run: sh exword/test/build.sh
+
+      - name: Self-tests (exword)
+        run: python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb
+
+      - name: Self-tests (classpad)
+        run: |
+          python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb --machine classpad
+          python3 exword/tools/cptest.py --qemu build/qemu-system-sh4eb
 
       - name: Package ExQlem
         run: |
@@ -248,8 +265,9 @@ jobs:
                   shutil.copy2(source, destination)
           (root / 'README.txt').write_text(
               'ExQlem native Windows x64 build (QEMU 10.1.0).\n'
-              'Run from PowerShell or Command Prompt. Example:\n'
+              'Run from PowerShell or Command Prompt. Examples:\n'
               '  bin\\qemu-system-sh4eb.exe -machine exword,dump=C:\\path\\to\\_CN_DUMP -display sdl\n'
+              '  bin\\qemu-system-sh4eb.exe -machine classpad,nor=C:\\path\\to\\cp-nor.img -display sdl\n'
               'Provide your own legally obtained firmware.\n',
               encoding='utf-8')
           print(f'Bundled {len(list(bindir.glob("*.dll")))} DLLs')
@@ -267,6 +285,7 @@ jobs:
           $machines = & $qemu -machine help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not ($machines -match '^exword\s')) { throw 'EX-word machine not registered' }
+          if (-not ($machines -match '^classpad\s')) { throw 'ClassPad machine not registered' }
           $displays = & $qemu -display help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not ($displays -match '^\s*sdl\s*$')) { throw 'SDL display not registered' }

@@ -32,3 +32,19 @@ See [docs/UBC-BTU-SCIF-USB.md](docs/UBC-BTU-SCIF-USB.md). Quick start:
     -machine exword,btu=on                    # decode the Java BTU hand-off instruction J_JP @Rn
     -serial stdio                             # SCIF0
     -chardev socket,id=usb0,...,server=on -machine exword,usbbridge=usb0   # USB cable
+
+
+## Storage (SD card, NOR / Fugue fls0)
+
+See [docs/STORAGE.md](docs/STORAGE.md).
+
+    -machine exword,sd=card.img                      # SDHC card in the SDHI slot
+    -machine exword,nand=nand.img                    # raw NAND (linear 528-byte sectors, nand-class/nand-spb) behind FLCTL, see docs/STORAGE.md
+    -machine exword,nor=flash.nor,nor-size=64        # persistent CFI NOR (tools/mkflash.py, tools/mkfugue.py)
+    -machine exword,nor-size=64,rom=OS.bin,fls0=fugue.bin
+
+## classpad machine
+
+`-machine classpad` selects the fx-CP400 / ClassPad II board profile in the same binary
+(320x528 LCD, I2C touch chip at 0x80, keyboard matrix, 64 MiB NOR). See `docs/CLASSPAD.md`.
+Tests: `tools/selftest.py --machine classpad` and `tools/cptest.py`.

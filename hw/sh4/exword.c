@@ -27,16 +27,29 @@
 #include "exec/cputlb.h"
 #include "exec/tb-flush.h"
 #include "chardev/char-fe.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
+#include "qobject/qdict.h"
+#include "hw/block/flash.h"
+#include "qapi/visitor.h"
 #include "exword_intr.h"
 
 #define PCLK_HZ        33000000ULL
+/* EX-word panel (rotated, 528x320 visible at GRAM y offset 40) */
 #define LCD_W          528
 #define LCD_H          320
 #define LCD_YOFF       40
 #define GRAM_H         (LCD_YOFF + LCD_H + 8)
+/* fx-CP400 / ClassPad II panel: 400x640 LCD RAM, visible 320x528 at x=40 */
+#define CP_GW          400
+#define CP_GH          640
+#define CP_VX          40
+#define CP_VW          320
+#define CP_VH          528
 #define I2C_UNIT_NS    80
 
 #define TYPE_EXWORD_MACHINE MACHINE_TYPE_NAME("exword")
+#define TYPE_CLASSPAD_MACHINE MACHINE_TYPE_NAME("classpad")
 OBJECT_DECLARE_SIMPLE_TYPE(ExwordMachine, EXWORD_MACHINE)
 
 typedef struct TmuCh {
@@ -58,10 +71,28 @@ typedef enum {
     I_RECVWAIT, I_STOPLO, I_STOPHI
 } I2CState;
 
+typedef struct SdCardState {
+    int state, dir;          /* dir: 1 rd, 2 rd armed, 3 reg, 4 wr, 5 reg rd */
+    uint32_t lba, blkcnt, err;
+    uint16_t rca;
+    unsigned pos, dlen;
+    bool app, multi;
+    uint8_t buf[512];
+} SdCardState;
+
 struct ExwordMachine {
     MachineState parent_obj;
     char *dump;
     char *rom;
+    char *nor_path;          /* writable CFI NOR image (persistent) */
+    uint32_t nor_mb;         /* NOR size in MiB: 32 (EX-word) or 64 (fx-CP400) */
+    char *fls0_path;         /* flash storage image overlaid into the NOR */
+    bool fls0_off_set;
+    uint64_t fls0_off;       /* chip offset of the overlay (Fugue: 0x1A20000) */
+    bool cp;                 /* classpad (fx-CP400 / ClassPad II) board profile */
+    uint64_t vram_addr;      /* classpad: scan out RGB565-BE VRAM from here (0 = off) */
+    int gw, gh, vx, vy, vw, vh;   /* LCD RAM size and visible window */
+    bool rot;                /* EX-word: panel shown rotated 180 degrees */
     CPUSH4State *env;
     CPUState *cs;
 
@@ -96,6 +127,7 @@ struct ExwordMachine {
     QEMUTimer *i2c_timer;
     uint8_t t_cmd; int t_byte; bool t_addr; int t_slave;
     uint8_t accel[256]; int accel_ptr;
+    uint8_t tc_reg, tc_wr[256]; bool tc_trig;   /* classpad touch chip */
 
     /* touch */
     bool pen; int tx, ty;
@@ -137,10 +169,25 @@ struct ExwordMachine {
     /* FLCTL */
     uint32_t fl[0x28];
     MemoryRegion io_flctl;
+    /* NAND image behind FLCTL (nand=) */
+    BlockBackend *nand_blk;
+    char *nand_path;
+    uint64_t nand_class;        /* FLADR encoding class: 4 (other), 5, 6 */
+    uint64_t nand_spb;          /* 512+16 byte sectors per erase block */
+    uint64_t nand_id;           /* low 40 bits: 5 ID bytes, first in MSB */
+    int nand_mode;              /* 0 idle, 1 read, 2 program */
+    uint8_t *nand_m, *nand_s;   /* main/spare staging */
+    size_t nand_mlen, nand_mpos, nand_slen, nand_spos;
+    unsigned nand_nsec;
+    int64_t nand_addr;
 
     /* Cmod2A, SDHI */
     uint8_t cmod[0x68];
     uint16_t sd[0x80];
+    SdCardState sdc;
+    BlockBackend *sd_blk;
+    char *sd_path;
+    bool sd_ro;
     MemoryRegion io_cmod, io_sdhi;
 
     /* SPU2 DMA banks */
@@ -239,17 +286,32 @@ static int exword_vector_cb(void *opaque, int imask)
 {
     ExwordMachine *m = opaque;
     int best = -1, bestp = 0, i;
+    /* The OS parks the CPU with SR.IMASK=15 in SLEEP and relies on the RTC
+     * (ALM/PRI/CUI) to wake it (clemu: "ClassPad standby workaround"). */
+    bool sleepwake = (imask & 0x100) && (imask & 0xf) == 15;
 
+    imask &= 0xf;
     for (i = 0; i < EXW_NR_INTR; i++) {
-        int p;
+        int p, eff = imask, code = exw_intr_table[i].code;
         if (intr_masked(m, i) || !intr_req(m, i)) {
             continue;
         }
         p = intr_prio(m, i);
-        if (p && p > imask && p > bestp) {
+        if (sleepwake && p && (code == 0xa80 || code == 0xaa0 || code == 0xac0)) {
+            eff = 0;
+        }
+        if (p && p > eff && p > bestp) {
             bestp = p;
             best = i;
         }
+    }
+    if (best < 0) {
+        const ExwIntr *pri = &exw_intr_table[INTR_PRI];
+
+        EXW_TRACE(LOG_UNIMP, "TRACE vec none imask=%d pri req=%d masked=%d prio=%d sleep=%d\n",
+                  imask, !!intr_req(m, INTR_PRI), !!intr_masked(m, INTR_PRI),
+                  intr_prio(m, INTR_PRI), m->env->in_sleep);
+        (void)pri;
     }
     return best < 0 ? -1 : exw_intr_table[best].code;
 }
@@ -622,7 +684,11 @@ static bool slave_write(ExwordMachine *m, uint8_t v)
     if (m->t_addr) {
         m->t_addr = false;
         m->t_byte = 0;
-        if ((v & 0xfe) == 0x90) {
+        if (m->cp && (v & 0xfe) == 0x80) {
+            m->t_slave = 3;
+            return true;
+        }
+        if (!m->cp && (v & 0xfe) == 0x90) {
             m->t_slave = 1;
             return true;
         }
@@ -633,7 +699,21 @@ static bool slave_write(ExwordMachine *m, uint8_t v)
         m->t_slave = 0;
         return false;
     }
-    if (m->t_slave == 1) {
+    if (m->t_slave == 3) {
+        /* ClassPad touch chip: first byte selects a register, further
+         * bytes are stored (verify-write echo, as clemu). 0xa8 = convert */
+        if (m->t_byte == 0) {
+            m->tc_reg = v;
+            if (v == 0xa8) {
+                m->tc_trig = true;
+            } else if (v != 0x68) {
+                m->tc_trig = false;
+            }
+        } else {
+            m->tc_wr[m->tc_reg] = v;
+        }
+        m->t_byte++;
+    } else if (m->t_slave == 1) {
         m->t_cmd = v;
         m->t_byte = 0;
     } else if (m->t_slave == 2) {
@@ -642,8 +722,30 @@ static bool slave_write(ExwordMachine *m, uint8_t v)
     return m->t_slave != 0;
 }
 
+/* x/y regs of the ClassPad touch chip: clemu calibration */
+static uint16_t cp_touch_raw(ExwordMachine *m, bool y)
+{
+    int v = y ? m->ty * 0x660 / 0x100 + 0x104 : m->tx * 0x9e5 / 0x100 + 0x1b8;
+
+    return (uint16_t)(v << 4);
+}
+
 static uint8_t slave_read(ExwordMachine *m)
 {
+    if (m->t_slave == 3) {
+        int idx = m->t_byte++;
+
+        if (m->tc_reg == 0x84) {
+            uint16_t w[8] = { cp_touch_raw(m, false), cp_touch_raw(m, true),
+                              m->pen ? 0x100 : 0, 0, 0, 0, 0, 0 };
+
+            return idx < 16 ? (w[idx / 2] >> ((idx & 1) ? 0 : 8)) & 0xff : 0;
+        }
+        if (m->tc_reg == 0x68) {
+            return 0x42 | (m->pen ? 1 : 0);
+        }
+        return m->tc_wr[m->tc_reg];
+    }
     if (m->t_slave == 1) {
         uint8_t r = (touch_sample(m) >> (m->t_byte % 2 ? 0 : 8)) & 0xff;
         m->t_byte++;
@@ -947,12 +1049,25 @@ static const MemoryRegionOps i2c_ops = {
 /* GPIO ports                                                          */
 /* ------------------------------------------------------------------ */
 
+static bool exword_vbus(ExwordMachine *m);
+
 static uint8_t port_read8(ExwordMachine *m, unsigned o)
 {
     uint8_t latch = m->port[o];
 
     if (!((o >= 0x120 && o < 0x140) || (o >= 0x160 && o < 0x166))) {
         return 0;
+    }
+    if (m->cp) {
+        bool vb = exword_vbus(m);
+
+        switch (o) {
+        case 0x12e: return (latch & ~0x10) | (vb ? 0 : 0x10);  /* PH4 */
+        case 0x13a: return (latch & ~0x01) | (vb ? 0 : 0x01);  /* PQ0 */
+        case 0x13c: return (m->dcx << 4) | ((!m->pen) << 5);
+        case 0x162: return (latch & ~0x02) | (vb ? 0 : 0x02);  /* PU1 */
+        }
+        return latch;
     }
     switch (o) {
     case 0x12e: return latch | 0x10;                   /* PH4: no cable */
@@ -1020,15 +1135,15 @@ static void lcd_start_window(ExwordMachine *m)
     m->hi_x = (((sca[2] & 3) << 8) | sca[3]) + 1;
     m->lo_y = ((spa[0] & 3) << 8) | spa[1];
     m->hi_y = (((spa[2] & 3) << 8) | spa[3]) + 1;
-    /* mirror_address_window: panel is mounted rotated */
-    if (m->sam_mx && m->hi_x <= LCD_W) {
-        int lo = LCD_W - m->hi_x, hi = LCD_W - m->lo_x;
+    /* mirror_address_window: the EX-word panel is mounted rotated */
+    if (m->rot && m->sam_mx && m->hi_x <= m->gw) {
+        int lo = m->gw - m->hi_x, hi = m->gw - m->lo_x;
         m->lo_x = lo;
         m->hi_x = hi;
     }
-    if (m->sam_my && m->lo_y >= LCD_YOFF && m->hi_y <= LCD_YOFF + LCD_H) {
-        int end = LCD_YOFF + LCD_H;
-        int lo = end - (m->hi_y - LCD_YOFF), hi = end - (m->lo_y - LCD_YOFF);
+    if (m->rot && m->sam_my && m->lo_y >= m->vy && m->hi_y <= m->vy + m->vh) {
+        int end = m->vy + m->vh;
+        int lo = end - (m->hi_y - m->vy), hi = end - (m->lo_y - m->vy);
         m->lo_y = lo;
         m->hi_y = hi;
     }
@@ -1045,9 +1160,9 @@ static void lcd_fb_write(ExwordMachine *m, uint16_t v)
     if (!m->lcd_started) {
         lcd_start_window(m);
     }
-    if (m->pos_x >= 0 && m->pos_x < LCD_W && m->pos_y >= 0 &&
-        m->pos_y < GRAM_H) {
-        m->gram[m->pos_y * LCD_W + m->pos_x] = rgb565(v);
+    if (m->pos_x >= 0 && m->pos_x < m->gw && m->pos_y >= 0 &&
+        m->pos_y < m->gh) {
+        m->gram[m->pos_y * m->gw + m->pos_x] = rgb565(v);
     }
     sx = m->sam_mx ? -1 : 1;
     sy = m->sam_my ? -1 : 1;
@@ -1134,30 +1249,51 @@ static const MemoryRegionOps lcd_ops = {
     .valid.min_access_size = 1, .valid.max_access_size = 4,
 };
 
-/* display console: panel shown rotated 180 degrees like clemu screenshots */
+/* display console: the EX-word panel is shown rotated 180 degrees like clemu
+ * screenshots; the ClassPad panel is shown upright. With vram= the ClassPad
+ * console scans out an RGB565 big-endian framebuffer straight from RAM. */
 static void exword_gfx_update(void *opaque)
 {
     ExwordMachine *m = opaque;
     DisplaySurface *ds = qemu_console_surface(m->con);
-    uint32_t *dst = surface_data(ds);
-    int x, y;
+    uint32_t *dst;
+    int x, y, w = m->vw, h = m->vh;
 
-    if (!m->lcd_dirty && surface_width(ds) == LCD_W) {
+    if (!m->vram_addr && !m->lcd_dirty && surface_width(ds) == w) {
         return;
     }
-    if (surface_width(ds) != LCD_W || surface_height(ds) != LCD_H) {
-        qemu_console_resize(m->con, LCD_W, LCD_H);
+    if (surface_width(ds) != w || surface_height(ds) != h) {
+        qemu_console_resize(m->con, w, h);
         ds = qemu_console_surface(m->con);
-        dst = surface_data(ds);
     }
-    for (y = 0; y < LCD_H; y++) {
-        for (x = 0; x < LCD_W; x++) {
-            dst[(LCD_H - 1 - y) * LCD_W + (LCD_W - 1 - x)] =
-                m->gram[(y + LCD_YOFF) * LCD_W + x];
+    dst = surface_data(ds);
+    if (m->vram_addr) {
+        uint8_t *row = g_malloc(w * 2);
+
+        for (y = 0; y < h; y++) {
+            address_space_read(&address_space_memory,
+                               m->vram_addr + (hwaddr)y * w * 2,
+                               MEMTXATTRS_UNSPECIFIED, row, w * 2);
+            for (x = 0; x < w; x++) {
+                dst[y * w + x] = rgb565(lduw_be_p(row + 2 * x));
+            }
+        }
+        g_free(row);
+    } else {
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                uint32_t px = m->gram[(y + m->vy) * m->gw + x + m->vx];
+
+                if (m->rot) {
+                    dst[(h - 1 - y) * w + (w - 1 - x)] = px;
+                } else {
+                    dst[y * w + x] = px;
+                }
+            }
         }
     }
     m->lcd_dirty = false;
-    dpy_gfx_update(m->con, 0, 0, LCD_W, LCD_H);
+    dpy_gfx_update(m->con, 0, 0, w, h);
 }
 
 static void exword_gfx_invalidate(void *opaque)
@@ -1171,6 +1307,53 @@ static const GraphicHwOps exword_gfx_ops = {
     .gfx_update = exword_gfx_update,
 };
 
+/* host keyboard -> ClassPad KIU matrix (rows/cols as in clemu key_to_kiu) */
+static void cp_key_event(ExwordMachine *m, int q, bool down)
+{
+    static const struct { int q; uint8_t row, col; } map[] = {
+        { Q_KEY_CODE_CTRL, 5, 7 }, { Q_KEY_CODE_LEFT, 3, 6 },
+        { Q_KEY_CODE_UP, 4, 7 }, { Q_KEY_CODE_RIGHT, 3, 7 },
+        { Q_KEY_CODE_BACKSPACE, 2, 7 }, { Q_KEY_CODE_SHIFT, 1, 7 },
+        { Q_KEY_CODE_DOWN, 4, 6 }, { Q_KEY_CODE_END, 0, 1 },
+        { Q_KEY_CODE_R, 6, 7 }, { Q_KEY_CODE_X, 6, 6 },
+        { Q_KEY_CODE_Y, 5, 6 }, { Q_KEY_CODE_Z, 3, 5 },
+        { Q_KEY_CODE_W, 2, 6 }, { Q_KEY_CODE_SLASH, 1, 6 },
+        { Q_KEY_CODE_KP_DIVIDE, 1, 6 }, { Q_KEY_CODE_BRACKET_LEFT, 6, 5 },
+        { Q_KEY_CODE_7, 5, 5 }, { Q_KEY_CODE_KP_7, 5, 5 },
+        { Q_KEY_CODE_8, 4, 5 }, { Q_KEY_CODE_KP_8, 4, 5 },
+        { Q_KEY_CODE_9, 2, 5 }, { Q_KEY_CODE_KP_9, 2, 5 },
+        { Q_KEY_CODE_KP_MULTIPLY, 1, 5 }, { Q_KEY_CODE_BRACKET_RIGHT, 6, 4 },
+        { Q_KEY_CODE_4, 5, 4 }, { Q_KEY_CODE_KP_4, 5, 4 },
+        { Q_KEY_CODE_5, 4, 4 }, { Q_KEY_CODE_KP_5, 4, 4 },
+        { Q_KEY_CODE_6, 2, 4 }, { Q_KEY_CODE_KP_6, 2, 4 },
+        { Q_KEY_CODE_MINUS, 1, 4 }, { Q_KEY_CODE_KP_SUBTRACT, 1, 4 },
+        { Q_KEY_CODE_COMMA, 6, 3 }, { Q_KEY_CODE_1, 5, 3 },
+        { Q_KEY_CODE_KP_1, 5, 3 }, { Q_KEY_CODE_2, 4, 3 },
+        { Q_KEY_CODE_KP_2, 4, 3 }, { Q_KEY_CODE_3, 2, 3 },
+        { Q_KEY_CODE_KP_3, 2, 3 }, { Q_KEY_CODE_KP_ADD, 1, 3 },
+        { Q_KEY_CODE_EQUAL, 1, 3 }, { Q_KEY_CODE_0, 5, 2 },
+        { Q_KEY_CODE_KP_0, 5, 2 }, { Q_KEY_CODE_DOT, 4, 2 },
+        { Q_KEY_CODE_KP_DECIMAL, 4, 2 }, { Q_KEY_CODE_E, 2, 2 },
+        { Q_KEY_CODE_RET, 1, 2 }, { Q_KEY_CODE_KP_ENTER, 1, 2 },
+    };
+
+    if (!m->cp) {
+        return;
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(map); i++) {
+        if (map[i].q == q) {
+            uint16_t bit = 1 << (map[i].col + (map[i].row & 1) * 8);
+
+            if (down) {
+                m->keys[map[i].row / 2] |= bit;
+            } else {
+                m->keys[map[i].row / 2] &= ~bit;
+            }
+            return;
+        }
+    }
+}
+
 /* absolute pointer -> touch panel */
 static void exword_input_event(DeviceState *dev, QemuConsole *src,
                                InputEvent *evt)
@@ -1180,13 +1363,21 @@ static void exword_input_event(DeviceState *dev, QemuConsole *src,
     InputBtnEvent *btn;
 
     switch (evt->type) {
+    case INPUT_EVENT_KIND_KEY:
+        if (evt->u.key.data->key->type == KEY_VALUE_KIND_QCODE) {
+            cp_key_event(m, evt->u.key.data->key->u.qcode.data,
+                         evt->u.key.data->down);
+        }
+        break;
     case INPUT_EVENT_KIND_ABS:
         mv = evt->u.abs.data;
         if (mv->axis == INPUT_AXIS_X) {
-            /* the console shows GRAM rotated 180 degrees: undo that */
-            m->tx = LCD_W - 1 - mv->value * LCD_W / 0x8000;
+            /* the EX-word console shows GRAM rotated 180 degrees: undo that */
+            m->tx = m->rot ? m->vw - 1 - mv->value * m->vw / 0x8000
+                           : mv->value * m->vw / 0x8000;
         } else if (mv->axis == INPUT_AXIS_Y) {
-            m->ty = LCD_H - 1 - mv->value * LCD_H / 0x8000;
+            m->ty = m->rot ? m->vh - 1 - mv->value * m->vh / 0x8000
+                           : mv->value * m->vh / 0x8000;
         }
         break;
     case INPUT_EVENT_KIND_BTN:
@@ -1206,7 +1397,7 @@ static void exword_input_sync(DeviceState *dev)
 
 static const QemuInputHandler exword_input = {
     .name = "exword touch",
-    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_KEY,
     .event = exword_input_event,
     .sync = exword_input_sync,
 };
@@ -1237,11 +1428,184 @@ static uint32_t fl_mask(unsigned idx)
     return 0xffffffff;
 }
 
+#define NAND_SSZ 528
+
+static int64_t nand_size(ExwordMachine *m)
+{
+    return m->nand_blk ? blk_getlength(m->nand_blk) : 0;
+}
+
+static void nand_update_cnt(ExwordMachine *m)
+{
+    unsigned a = 0, b = 0;
+
+    if (m->nand_mode == 1) {
+        a = (m->nand_mlen - m->nand_mpos) / 4;
+        b = (m->nand_slen - m->nand_spos) / 4;
+    } else if (m->nand_mode == 2) {
+        a = (m->nand_nsec * 512 - m->nand_mlen) / 4;
+        b = (m->nand_nsec * 16 - m->nand_slen) / 4;
+    }
+    a = MIN(a, 32);
+    b = MIN(b, 4);
+    m->fl[5] = (m->fl[5] & 0xffff) | (a << 16) | (b << 24);
+}
+
+static void nand_done(ExwordMachine *m)
+{
+    m->fl[0x2c / 4] |= 2;
+    m->fl[0x18 / 4] &= ~0xf180u;
+}
+
+/* Inverse of the firmware's sector -> FLADR/FLADR2 encoding (8004a9b8):
+ *   class 6: FLADR = (s&0xffff0)<<12 | (s&15)*0x210,  FLADR2 = s>>20
+ *   class 5: FLADR = (s&0x7fff8)<<13 | (s&7)*0x21b,   FLADR2 = s>>19
+ *   other  : FLADR = (s&0x3fffc)<<14 | (s&3)*0x210,   FLADR2 = s>>18
+ * +0x200 in the column selects the spare part of that sector. */
+static uint64_t nand_sector(ExwordMachine *m, bool *spare)
+{
+    unsigned sh = m->nand_class == 6 ? 4 : m->nand_class == 5 ? 3 : 2;
+    unsigned stride = m->nand_class == 5 ? 0x21b : 0x210;
+    uint64_t page = (m->fl[3] >> 16) | ((uint64_t)(m->fl[4] & 0xff) << 16);
+    unsigned col = m->fl[3] & 0xffff;
+
+    if (spare) {
+        *spare = (col % stride) >= 0x200;
+    }
+    return (page << sh) + col / stride;
+}
+
+static void nand_start(ExwordMachine *m)
+{
+    uint32_t cdr = m->fl[2], dcr = m->fl[1];
+    uint8_t c1 = cdr & 0xff, c2 = (cdr >> 8) & 0xff;
+    uint64_t sec = nand_sector(m, NULL);
+    int64_t addr = sec * NAND_SSZ;
+    unsigned n = dcr & 0xff;
+    int64_t size = nand_size(m);
+    unsigned i;
+
+    g_free(m->nand_m);
+    g_free(m->nand_s);
+    m->nand_m = m->nand_s = NULL;
+    m->nand_mode = 0;
+    m->nand_mlen = m->nand_mpos = m->nand_slen = m->nand_spos = 0;
+    EXW_TRACE(LOG_UNIMP, "TRACE nand cmd=%02x/%02x dcr=%x adr=%x/%x n=%u\n",
+              c1, c2, dcr, m->fl[3], m->fl[4], n);
+
+    if (c1 == 0x90) {
+        m->fl[4] = (uint32_t)(m->nand_id >> 8);      /* first four ID bytes */
+    } else if (c1 == 0x70) {
+        m->fl[4] = 0xe0e0e0e0;                        /* seen on a real A8500 */
+    } else if (c1 == 0x00 && c2 == 0x30) {
+        n = MIN(n, 0x80);
+        m->nand_mode = 1;
+        m->nand_m = g_malloc0(n * 512 + 1);
+        m->nand_s = g_malloc0(n * 16 + 1);
+        for (i = 0; i < n; i++) {
+            uint8_t buf[NAND_SSZ];
+
+            memset(buf, 0xff, sizeof(buf));
+            if (addr + (int64_t)(i + 1) * NAND_SSZ <= size) {
+                blk_pread(m->nand_blk, addr + (int64_t)i * NAND_SSZ,
+                          NAND_SSZ, buf, 0);
+            }
+            memcpy(m->nand_m + i * 512, buf, 512);
+            memcpy(m->nand_s + i * 16, buf + 512, 16);
+        }
+        m->nand_mlen = n * 512;
+        m->nand_slen = n * 16;
+    } else if (c1 == 0x80 && c2 == 0x10) {
+        n = MIN(n, 0x80);
+        m->nand_mode = 2;
+        m->nand_nsec = n;
+        m->nand_addr = addr;
+        m->nand_m = g_malloc0(n * 512 + 4);
+        m->nand_s = g_malloc0(n * 16 + 4);
+        nand_update_cnt(m);
+        m->fl[0x2c / 4] &= ~2u;    /* completes when all data is in */
+        return;
+    } else if (c1 == 0x60 && c2 == 0xd0) {
+        uint64_t bsz = m->nand_spb * NAND_SSZ;
+        int64_t b0 = (sec / m->nand_spb) * bsz;
+        uint8_t *ff = g_malloc(bsz);
+
+        memset(ff, 0xff, bsz);
+        if (b0 + (int64_t)bsz <= size) {
+            blk_pwrite(m->nand_blk, b0, bsz, ff, 0);
+        }
+        g_free(ff);
+    }
+    nand_update_cnt(m);
+    nand_done(m);
+}
+
+static void nand_prog_commit(ExwordMachine *m)
+{
+    unsigned i;
+
+    for (i = 0; i < m->nand_nsec; i++) {
+        uint8_t old[NAND_SSZ], neu[NAND_SSZ];
+        int64_t a = m->nand_addr + (int64_t)i * NAND_SSZ;
+        unsigned j;
+
+        if (a + NAND_SSZ > nand_size(m)) {
+            continue;
+        }
+        blk_pread(m->nand_blk, a, NAND_SSZ, old, 0);
+        memcpy(neu, m->nand_m + i * 512, 512);
+        memcpy(neu + 512, m->nand_s + i * 16, 16);
+        for (j = 0; j < NAND_SSZ; j++) {
+            neu[j] &= old[j];            /* NAND can only clear bits */
+        }
+        blk_pwrite(m->nand_blk, a, NAND_SSZ, neu, 0);
+    }
+    m->nand_mode = 0;
+    nand_update_cnt(m);
+    nand_done(m);
+}
+
+static uint32_t nand_fifo_read(ExwordMachine *m, bool spare)
+{
+    uint8_t *b = spare ? m->nand_s : m->nand_m;
+    size_t *pos = spare ? &m->nand_spos : &m->nand_mpos;
+    size_t len = spare ? m->nand_slen : m->nand_mlen;
+    uint32_t v = 0;
+
+    if (m->nand_mode == 1 && *pos + 4 <= len) {
+        v = ldl_be_p(b + *pos);
+        *pos += 4;
+    }
+    nand_update_cnt(m);
+    return v;
+}
+
+static void nand_fifo_write(ExwordMachine *m, bool spare, uint32_t v)
+{
+    uint8_t *b = spare ? m->nand_s : m->nand_m;
+    size_t *len = spare ? &m->nand_slen : &m->nand_mlen;
+    size_t cap = m->nand_nsec * (spare ? 16 : 512);
+
+    if (m->nand_mode != 2 || *len + 4 > cap) {
+        return;
+    }
+    stl_be_p(b + *len, v);
+    *len += 4;
+    nand_update_cnt(m);
+    if (m->nand_mlen == m->nand_nsec * 512u &&
+        m->nand_slen == m->nand_nsec * 16u) {
+        nand_prog_commit(m);
+    }
+}
+
 static uint64_t fl_read(void *opaque, hwaddr off, unsigned size)
 {
     ExwordMachine *m = opaque;
     unsigned idx = off / 4;
 
+    if (m->nand_blk && (off == 0x50 || off == 0x60)) {
+        return nand_fifo_read(m, off == 0x60);
+    }
     if (idx >= 0x28) {
         return 0;
     }
@@ -1258,6 +1622,10 @@ static void fl_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 
     EXW_TRACE(LOG_UNIMP, "TRACE flctl w %x=%x pc=%x\n", (unsigned)off,
                   (unsigned)v, m->env->pc);
+    if (m->nand_blk && (off == 0x50 || off == 0x60)) {
+        nand_fifo_write(m, off == 0x60, v);
+        return;
+    }
     if (idx >= 0x28) {
         return;
     }
@@ -1265,10 +1633,16 @@ static void fl_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         /* FLTRCR: TRSTRT completes instantly, TREND is write-0-to-clear */
         uint32_t trend = (m->fl[idx] & 2) & (uint32_t)v;
 
-        m->fl[idx] = (v & ~3u) | trend | ((v & 1) ? 2 : 0);
+        m->fl[idx] = (v & ~3u) | trend;
         if (v & 1) {
-            /* no NAND attached: R/B# never goes ready -> busy timeout */
-            m->fl[0x18 / 4] |= 0x1100;
+            if (m->nand_blk) {
+                m->fl[idx] &= ~2u;
+                nand_start(m);
+            } else {
+                m->fl[idx] |= 2;
+                /* no NAND attached: R/B# never goes ready -> busy timeout */
+                m->fl[0x18 / 4] |= 0x1100;
+            }
         }
     } else if (size == 4) {
         m->fl[idx] = v & fl_mask(idx);
@@ -1286,7 +1660,7 @@ static const MemoryRegionOps fl_ops = {
 };
 
 /* ------------------------------------------------------------------ */
-/* Cmod2A character expansion, SDHI (no card)                          */
+/* Cmod2A character expansion                                          */
 /* ------------------------------------------------------------------ */
 
 static uint32_t cmod_get(ExwordMachine *m, int off)
@@ -1372,11 +1746,199 @@ static const MemoryRegionOps cmod_ops = {
     .valid.min_access_size = 1, .valid.max_access_size = 4,
 };
 
+/* ------------------------------------------------------------------ */
+/* SDHI (Renesas/TMIO register map) + a minimal SDHC card on a raw     */
+/* image.  Programmed-I/O only (BUF at +0x30, byte order b0<<8|b1),   */
+/* which is what the stock firmware does.  The card image comes from   */
+/* "-drive if=sd,format=raw,file=..." or the machine option sd=<file>. */
+/* ------------------------------------------------------------------ */
+
+enum { SDC_IDLE, SDC_READY, SDC_IDENT, SDC_STBY, SDC_TRAN, SDC_DATA, SDC_RCV, SDC_PRG };
+enum { SDR_NONE, SDR_R1, SDR_R1B, SDR_R2, SDR_R3, SDR_R6, SDR_R7, SDR_BAD };
+
+#define SD_INFO1_RESPEND   0x0001
+#define SD_INFO1_ACCEND    0x0004
+#define SD_INFO1_PRESENT   0x0020
+#define SD_INFO1_NOWP      0x0080
+#define SD_INFO2_CMDTMO    0x0040
+#define SD_INFO2_BRE       0x0100
+#define SD_INFO2_BWE       0x0200
+#define SD_INFO2_BASE      0x2080
+
+static uint64_t sd_card_blocks(ExwordMachine *m)
+{
+    int64_t len = m->sd_blk ? blk_getlength(m->sd_blk) : 0;
+
+    return len > 0 ? (uint64_t)len / 512 : 0;
+}
+
+static void sd_put32(uint8_t *p, uint32_t v) { stl_be_p(p, v); }
+
+static uint32_t sd_card_status(ExwordMachine *m)
+{
+    return (m->sdc.state << 9) | (1u << 8) | (m->sdc.app ? 1u << 5 : 0) |
+           m->sdc.err;
+}
+
+static void sd_make_csd(ExwordMachine *m, uint8_t *c)
+{
+    uint64_t cs = sd_card_blocks(m) / 1024;
+
+    if (cs < 1) {
+        cs = 1;
+    }
+    cs -= 1;
+    memset(c, 0, 16);
+    c[0] = 0x40;                    /* CSD v2 */
+    c[1] = 0x0e; c[2] = 0x00; c[3] = 0x32;
+    c[4] = 0x5b; c[5] = 0x59;       /* CCC, READ_BL_LEN=9 */
+    c[7] = (cs >> 16) & 0x3f; c[8] = cs >> 8; c[9] = cs;
+    c[10] = 0x7f; c[11] = 0x80;     /* ERASE_BLK_EN, SECTOR_SIZE */
+    c[12] = 0x0a; c[13] = 0x40;     /* WR_BL_LEN=9 */
+    c[15] = 1;
+}
+
+static void sd_make_cid(uint8_t *c)
+{
+    memset(c, 0, 16);
+    c[0] = 0x00; c[1] = 'E'; c[2] = 'X'; memcpy(c + 3, "EXSD0", 5);
+    c[8] = 0x10; sd_put32(c + 9, 0xe3a00001); c[13] = 0x01; c[14] = 0x24;
+    c[15] = 1;
+}
+
+/* Fill the SDHI response registers (words, low half first) */
+static void sd_set_resp48(ExwordMachine *m, uint32_t v)
+{
+    memset(&m->sd[6], 0, 16);
+    m->sd[6] = v & 0xffff;
+    m->sd[7] = v >> 16;
+}
+
+static void sd_set_resp136(ExwordMachine *m, const uint8_t *r16)
+{
+    uint8_t raw[16] = { 0 };
+    int i;
+
+    memcpy(raw + 1, r16, 15);       /* drop the CRC byte, right-align */
+    for (i = 0; i < 4; i++) {       /* raw word i -> RSP regs 0x0c+4*(3-i) */
+        uint32_t w = ldl_be_p(raw + 4 * i);
+        int reg = 6 + 2 * (3 - i);
+
+        m->sd[reg] = w & 0xffff;
+        m->sd[reg + 1] = w >> 16;
+    }
+}
+
+static void sd_data_start_read(ExwordMachine *m)
+{
+    uint8_t *b = m->sdc.buf;
+
+    if (m->sdc.blkcnt == 0 || (m->sd_blk &&
+        blk_pread(m->sd_blk, (int64_t)m->sdc.lba * 512, 512, b, 0) < 0)) {
+        memset(b, 0xff, 512);
+    }
+    m->sdc.pos = 0;
+    m->sdc.dir = 1;
+    m->sd[0x1e / 2] |= SD_INFO2_BRE;
+}
+
+static void sd_data_finish(ExwordMachine *m)
+{
+    m->sdc.dir = 0;
+    m->sdc.state = SDC_TRAN;
+    m->sd[0x1e / 2] &= ~(SD_INFO2_BRE | SD_INFO2_BWE);
+    m->sd[0x1c / 2] |= SD_INFO1_ACCEND;
+}
+
+/* execute a card command; returns the response kind, fills *resp */
+static int sd_card_cmd(ExwordMachine *m, unsigned idx, uint32_t arg,
+                       uint32_t *resp, uint8_t *r136)
+{
+    SdCardState *c = &m->sdc;
+    bool app = c->app;
+    uint64_t nb = sd_card_blocks(m);
+
+    c->app = false;
+    c->err = 0;
+    if (!m->sd_blk) {
+        return SDR_BAD;             /* no card: timeout */
+    }
+    *resp = 0;
+    if (app) {
+        switch (idx) {
+        case 6:  *resp = sd_card_status(m); return SDR_R1;
+        case 13: case 22: case 51:
+            memset(c->buf, 0, 512);
+            if (idx == 51) {        /* SCR: v2, 1/4-bit */
+                c->buf[0] = 0x02; c->buf[1] = 0x35; c->buf[2] = 0x80;
+            }
+            c->dlen = idx == 13 ? 64 : (idx == 51 ? 8 : 4);
+            c->pos = 0; c->dir = 3; c->state = SDC_DATA;
+            *resp = sd_card_status(m);
+            return SDR_R1;
+        case 23: case 42:
+            *resp = sd_card_status(m); return SDR_R1;
+        case 41:
+            if (c->state == SDC_IDLE) {
+                c->state = SDC_READY;
+            }
+            *resp = 0xc0ff8000;     /* ready, CCS, 2.7-3.6V */
+            return SDR_R3;
+        default: break;
+        }
+    }
+    switch (idx) {
+    case 0:  c->state = SDC_IDLE; c->rca = 0; return SDR_NONE;
+    case 8:  *resp = arg & 0xfff; return SDR_R7;
+    case 55: c->app = true; *resp = sd_card_status(m); return SDR_R1;
+    case 2:  c->state = SDC_IDENT; sd_make_cid(r136); return SDR_R2;
+    case 3:  c->rca = 0x1234;
+             *resp = (c->rca << 16) | 0x0500;   /* state: ident, ready */
+             c->state = SDC_STBY;
+             return SDR_R6;
+    case 7:  c->state = (arg >> 16) == c->rca ? SDC_TRAN : SDC_STBY;
+             *resp = sd_card_status(m); return SDR_R1B;
+    case 9:  sd_make_csd(m, r136); return SDR_R2;
+    case 10: sd_make_cid(r136); return SDR_R2;
+    case 12: c->dir = 0; c->blkcnt = 0; c->state = SDC_TRAN;
+             m->sd[0x1e / 2] &= ~(SD_INFO2_BRE | SD_INFO2_BWE);
+             *resp = sd_card_status(m); return SDR_R1B;
+    case 13: *resp = sd_card_status(m); return SDR_R1;
+    case 16: *resp = sd_card_status(m); return SDR_R1;
+    case 17: case 18:
+        if (arg >= nb) { c->err = 1u << 31; }
+        c->lba = arg; c->state = SDC_DATA;
+        c->blkcnt = idx == 17 ? 1 : 0xffffffff;
+        c->multi = idx == 18;
+        *resp = sd_card_status(m);
+        c->dir = 2;                 /* armed; SDHI starts the transfer */
+        return SDR_R1;
+    case 24: case 25:
+        if (arg >= nb) { c->err = 1u << 31; }
+        c->lba = arg; c->state = SDC_RCV;
+        c->blkcnt = idx == 24 ? 1 : 0xffffffff;
+        c->multi = idx == 25;
+        *resp = sd_card_status(m);
+        c->dir = 4;
+        return SDR_R1;
+    case 32: case 33: case 38: case 23:
+        *resp = sd_card_status(m); return idx == 38 ? SDR_R1B : SDR_R1;
+    case 6: case 59: *resp = sd_card_status(m); return SDR_R1;
+    default:
+        c->err = 1u << 22;          /* ILLEGAL_COMMAND */
+        *resp = sd_card_status(m);
+        return SDR_R1;
+    }
+}
+
 static void sd_reset(ExwordMachine *m)
 {
+    bool card = m->sd_blk != NULL;
+
     memset(m->sd, 0, sizeof(m->sd));
-    m->sd[0x1c / 2] = 0;
-    m->sd[0x1e / 2] = 0x80;
+    memset(&m->sdc, 0, sizeof(m->sdc));
+    m->sd[0x1c / 2] = card ? (SD_INFO1_PRESENT | SD_INFO1_NOWP) : 0;
+    m->sd[0x1e / 2] = SD_INFO2_BASE;
     m->sd[0x20 / 2] = 0xffff;
     m->sd[0x22 / 2] = 0xffff;
     m->sd[0x26 / 2] = 512;
@@ -1385,10 +1947,125 @@ static void sd_reset(ExwordMachine *m)
     m->sd[0xe2 / 2] = 0x490c;
 }
 
+static void sd_command(ExwordMachine *m, uint16_t v)
+{
+    unsigned idx = v & 0x3f;
+    uint32_t arg = m->sd[2] | ((uint32_t)m->sd[3] << 16), resp = 0;
+    uint8_t r136[16];
+    int kind;
+
+    m->sd[0] = v;
+    EXW_TRACE(LOG_UNIMP, "TRACE sd cmd %02x (raw %04x) arg %08x pc=%x\n", idx, v, arg, m->env->pc);
+    if (v & 0x40) {                 /* ACMD: CMD55 with the card's RCA first */
+        kind = sd_card_cmd(m, 55, (uint32_t)m->sdc.rca << 16, &resp, r136);
+        if (kind == SDR_BAD) {
+            goto timeout;
+        }
+    }
+    kind = sd_card_cmd(m, idx, arg, &resp, r136);
+    if (kind == SDR_BAD) {
+        goto timeout;
+    }
+    switch (kind) {
+    case SDR_R2:
+        sd_set_resp136(m, r136);
+        break;
+    case SDR_NONE:
+        memset(&m->sd[6], 0, 16);
+        break;
+    default:
+        sd_set_resp48(m, resp);
+        break;
+    }
+    m->sd[0x1c / 2] |= SD_INFO1_RESPEND;
+    m->sd[0x1e / 2] &= ~0x7f;
+
+    if (m->sdc.dir == 2 || m->sdc.dir == 4) {
+        /* the host programmed SECCNT for multi-block transfers */
+        if (m->sdc.multi) {
+            m->sdc.blkcnt = m->sd[0x0a / 2] ? m->sd[0x0a / 2] : 0xffff;
+        }
+        if (m->sdc.dir == 2) {
+            sd_data_start_read(m);
+        } else {
+            m->sdc.pos = 0;
+            m->sd[0x1e / 2] |= SD_INFO2_BWE;
+        }
+    } else if (m->sdc.dir == 3) {
+        m->sdc.dir = 5;             /* short register read (SCR/SD status) */
+        m->sd[0x1e / 2] |= SD_INFO2_BRE;
+    }
+    return;
+timeout:
+    memset(&m->sd[6], 0, 16);
+    m->sd[0x1e / 2] = (m->sd[0x1e / 2] & ~0x7f) | SD_INFO2_CMDTMO;
+    m->sd[0x1c / 2] |= SD_INFO1_RESPEND;
+    m->sdc.dir = 0;
+}
+
+static uint16_t sd_buf_read(ExwordMachine *m)
+{
+    SdCardState *c = &m->sdc;
+    uint16_t v;
+
+    if (c->dir != 1 && c->dir != 5) {
+        return 0;
+    }
+    v = (c->buf[c->pos] << 8) | c->buf[c->pos + 1];
+    c->pos += 2;
+    if (c->dir == 5) {
+        if (c->pos >= c->dlen) {
+            c->dir = 0;
+            c->state = SDC_TRAN;
+            m->sd[0x1c / 2] |= SD_INFO1_ACCEND;
+        }
+        return v;
+    }
+    if (c->pos >= 512) {
+        c->lba++;
+        if (--c->blkcnt == 0 || !c->multi) {
+            sd_data_finish(m);
+            /* STOP.SEC_ENABLE: the host expects the auto CMD12 */
+        } else {
+            sd_data_start_read(m);
+        }
+    }
+    return v;
+}
+
+static void sd_buf_write(ExwordMachine *m, uint16_t v)
+{
+    SdCardState *c = &m->sdc;
+
+    if (c->dir != 4) {
+        return;
+    }
+    c->buf[c->pos] = v >> 8;
+    c->buf[c->pos + 1] = v;
+    c->pos += 2;
+    if (c->pos >= 512) {
+        if (m->sd_blk && !m->sd_ro) {
+            blk_pwrite(m->sd_blk, (int64_t)c->lba * 512, 512, c->buf, 0);
+        }
+        c->pos = 0;
+        c->lba++;
+        if (--c->blkcnt == 0 || !c->multi) {
+            m->sd[0x1e / 2] &= ~SD_INFO2_BWE;
+            sd_data_finish(m);
+            c->dir = 0;
+        } else {
+            m->sd[0x1e / 2] |= SD_INFO2_BWE;     /* next block's buffer is free */
+        }
+    }
+}
+
 static uint64_t sd_read(void *opaque, hwaddr off, unsigned size)
 {
     ExwordMachine *m = opaque;
 
+    if ((off & 0xfe) == 0x30) {
+        return sd_buf_read(m);
+    }
     return m->sd[(off & 0xfe) / 2];
 }
 
@@ -1398,17 +2075,23 @@ static void sd_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     unsigned i = (off & 0xfe) / 2;
 
     v &= 0xffff;
-    if (off == 0x1c || off == 0x1e) {
-        m->sd[i] = (m->sd[i] & v) | (off == 0x1e ? 0x80 : 0);
+    if ((off & 0xfe) == 0x30) {
+        sd_buf_write(m, v);
+    } else if (off == 0x1c) {
+        /* INFO1: write 0 to clear the event bits, card/WP bits are status */
+        uint16_t ev = SD_INFO1_RESPEND | SD_INFO1_ACCEND | 0x08 | 0x10;
+
+        m->sd[i] = (m->sd[i] & ~ev) | (m->sd[i] & ev & v);
+    } else if (off == 0x1e) {
+        uint16_t ev = 0x7f | SD_INFO2_BRE | SD_INFO2_BWE;
+
+        m->sd[i] = (m->sd[i] & ~ev) | (m->sd[i] & ev & v);
     } else if (off == 0) {
-        m->sd[0] = v;
-        /* no card: response timeout */
-        memset(&m->sd[6], 0, 16);
-        m->sd[0x1e / 2] &= ~0x7f;
-        m->sd[0x1e / 2] |= 0x40;
-        m->sd[0x1c / 2] |= 1;
+        sd_command(m, v);
     } else if (off == 0xe0 && !(v & 1)) {
         sd_reset(m);
+    } else if (off == 0xe0) {
+        m->sd[i] = v;
     } else {
         m->sd[i] = v;
     }
@@ -1920,6 +2603,7 @@ static void rtc_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case 0x1a: m->rmonar = v; break;
     case 0x1c: m->rcr1 = v; break;
     case 0x1e:
+        EXW_TRACE(LOG_UNIMP, "TRACE rtc rcr2=%x pc=%x\n", (unsigned)v, m->env->pc);
         m->rcr2 = v;
         if (v & 0x80) {
             intr_raise(m, INTR_PRI);
@@ -2288,6 +2972,11 @@ typedef struct UsbDev {
     uint8_t latch[0x100];
     uint8_t fr[8]; int frlen, frneed;   /* frame reassembly */
 } UsbDev;
+
+static bool exword_vbus(ExwordMachine *m)
+{
+    return m->usb && m->usb->vbus;
+}
 
 static void usb_tx(ExwordMachine *m, uint8_t type, uint8_t ep,
                    const uint8_t *d, int n)
@@ -2831,6 +3520,7 @@ static void exword_init(MachineState *machine)
     MemoryRegion *sys = get_system_memory();
     SuperHCPU *cpu;
     gchar *romfile = NULL;
+    uint64_t nor_size;
     int i;
     static const struct { hwaddr base; uint64_t size; const char *name; } lat[] = {
         { 0x044c0000, 0x30, "extclk" },
@@ -2845,11 +3535,55 @@ static void exword_init(MachineState *machine)
     cpu = SUPERH_CPU(cpu_create(machine->cpu_type));
     m->env = &cpu->env;
     m->cs = CPU(cpu);
-    m->gram = g_new0(uint32_t, LCD_W * GRAM_H);
+    if (m->cp) {
+        m->gw = CP_GW; m->gh = CP_GH; m->vx = CP_VX; m->vy = 0;
+        m->vw = CP_VW; m->vh = CP_VH; m->rot = false;
+        m->tc_wr[0x68] = 0x42;
+    } else {
+        m->gw = LCD_W; m->gh = GRAM_H; m->vx = 0; m->vy = LCD_YOFF;
+        m->vw = LCD_W; m->vh = LCD_H; m->rot = true;
+    }
+    m->gram = g_new0(uint32_t, m->gw * m->gh);
 
     /* memory */
-    memory_region_init_ram(&m->rom_mr, NULL, "exword.rom", 32 * MiB, &error_fatal);
-    memory_region_add_subregion(sys, 0, &m->rom_mr);
+    if (!m->nor_mb) {
+        m->nor_mb = m->cp ? 64 : 32;     /* fx-CP400 has a 64 MiB NOR */
+    }
+    if (!m->fls0_off_set) {
+        m->fls0_off = 0x1A20000;
+    }
+    if (m->nor_mb != 32 && m->nor_mb != 64) {
+        error_report("exword: nor-size must be 32 or 64 (MiB)");
+        exit(1);
+    }
+    nor_size = (uint64_t)m->nor_mb * MiB;
+    if (m->nor_path) {
+        /* AMD/Spansion CFI NOR (S29GL256S 32 MiB / S29GL512S 64 MiB):
+         * real command cycles, programs and erases are written back */
+        QDict *nopts = qdict_new();
+        Error *nerr = NULL;
+        BlockBackend *nblk;
+
+        qdict_put_str(nopts, "driver", "raw");
+        nblk = blk_new_open(m->nor_path, NULL, nopts, BDRV_O_RDWR, &nerr);
+        if (!nblk) {
+            error_report_err(nerr);
+            exit(1);
+        }
+        blk_set_perm(nblk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                     BLK_PERM_ALL, &error_abort);
+        if (blk_getlength(nblk) != (int64_t)nor_size) {
+            error_report("exword: nor image %s must be exactly %u MiB",
+                         m->nor_path, m->nor_mb);
+            exit(1);
+        }
+        pflash_cfi02_register(0, "exword.nor", nor_size, nblk, 128 * KiB, 1, 2,
+                              0x0001, 0x227e, 0x2222, 0x2201, 0x555, 0x2aa, 1);
+    } else {
+        memory_region_init_ram(&m->rom_mr, NULL, "exword.rom", nor_size,
+                               &error_fatal);
+        memory_region_add_subregion(sys, 0, &m->rom_mr);
+    }
     add_ram(m, &m->ram, "exword.ram", 0x0c000000, 16 * MiB);
     add_ram(m, &m->rsram, "exword.rsram", 0xfd800000, 0x10000);
     add_ram(m, &m->xram, "exword.dspxram", 0xe5000000, 0x10000);
@@ -2875,17 +3609,44 @@ static void exword_init(MachineState *machine)
     } else if (m->dump) {
         romfile = g_build_filename(m->dump, "ROM32A.BIN", NULL);
     }
+    if (romfile && m->nor_path) {
+        warn_report("exword: rom=/dump= ROM ignored, nor= image is the flash content");
+        g_free(romfile);
+        romfile = NULL;
+    }
     if (romfile) {
         gchar *d = NULL; gsize l = 0;
         if (g_file_get_contents(romfile, &d, &l, NULL)) {
             memcpy(memory_region_get_ram_ptr(&m->rom_mr), d,
-                   MIN(l, 32 * MiB));
+                   MIN(l, nor_size));
             g_free(d);
         } else {
             error_report("exword: cannot read ROM %s", romfile);
             exit(1);
         }
         g_free(romfile);
+    }
+    if (m->fls0_path) {
+        gchar *d = NULL; gsize l = 0;
+
+        if (m->nor_path) {
+            error_report("exword: fls0= overlays the RAM-backed NOR only; "
+                         "build the flash image with exword/tools/mkflash.py");
+            exit(1);
+        }
+        if (!g_file_get_contents(m->fls0_path, &d, &l, NULL)) {
+            error_report("exword: cannot read fls0 image %s", m->fls0_path);
+            exit(1);
+        }
+        if (m->fls0_off + l > nor_size) {
+            error_report("exword: fls0 image (%zu bytes at 0x%" PRIx64
+                         ") does not fit the %u MiB NOR", (size_t)l,
+                         m->fls0_off, m->nor_mb);
+            exit(1);
+        }
+        memcpy((uint8_t *)memory_region_get_ram_ptr(&m->rom_mr) + m->fls0_off,
+               d, l);
+        g_free(d);
     }
     if (m->dump) {
         load_into(&m->ram, m->dump, "RAM16A.BIN");
@@ -2951,8 +3712,53 @@ static void exword_init(MachineState *machine)
     for (i = 0x20; i < 0x24; i++) {
         m->fl[i] = 0x03ff03ff;
     }
+    if (m->nand_path) {
+        QDict *opts = qdict_new();
+        Error *err = NULL;
+
+        qdict_put_str(opts, "driver", "raw");
+        m->nand_blk = blk_new_open(m->nand_path, NULL, opts, BDRV_O_RDWR, &err);
+        if (!m->nand_blk) {
+            error_report_err(err);
+            exit(1);
+        }
+        blk_set_perm(m->nand_blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                     BLK_PERM_ALL, &error_abort);
+        if (!m->nand_class) {
+            m->nand_class = 5;          /* A8500 value seen in RS RAM */
+        }
+        if (!m->nand_spb) {
+            m->nand_spb = 1024;         /* A8500 RS RAM 0xFD800F78 */
+        }
+        if (!m->nand_id) {
+            m->nand_id = 0xecda109544ULL;   /* Samsung K9F2G08U0x-like */
+        }
+    }
     add_io(m, &m->io_cmod, &cmod_ops, "exword.cmod2a", 0x04cd0000, 0x68, 5);
     add_io(m, &m->io_sdhi, &sd_ops, "exword.sdhi", 0x04cf0000, 0x100, 5);
+    if (m->sd_path) {
+        QDict *opts = qdict_new();
+        Error *err = NULL;
+
+        qdict_put_str(opts, "driver", "raw");
+        m->sd_blk = blk_new_open(m->sd_path, NULL, opts,
+                                 BDRV_O_RDWR | (m->sd_ro ? BDRV_O_SNAPSHOT : 0),
+                                 &err);
+        if (!m->sd_blk) {
+            error_report_err(err);
+            exit(1);
+        }
+        blk_set_perm(m->sd_blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                     BLK_PERM_ALL, &error_abort);
+    } else {
+        DriveInfo *di = drive_get(IF_SD, 0, 0);
+
+        if (di) {
+            m->sd_blk = blk_by_legacy_dinfo(di);
+            blk_set_perm(m->sd_blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                         BLK_PERM_ALL, &error_abort);
+        }
+    }
     sd_reset(m);
     add_io(m, &m->io_adc, &adc_ops, "exword.adc", 0x04610080, 0x10, 5);
     m->adc_vin[0] = m->adc_vin[1] = 1.65f;
@@ -3001,7 +3807,7 @@ static void exword_init(MachineState *machine)
     m->cmcsr = 0x0004;
 
     m->con = graphic_console_init(NULL, 0, &exword_gfx_ops, m);
-    qemu_console_resize(m->con, LCD_W, LCD_H);
+    qemu_console_resize(m->con, m->vw, m->vh);
     qemu_input_handler_register(NULL, &exword_input);
 
     qemu_register_reset(exword_reset, m);
@@ -3051,6 +3857,109 @@ static void exword_set_btu(Object *obj, bool v, Error **errp)
     EXWORD_MACHINE(obj)->btu = v;
 }
 
+static char *exword_get_sd(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->sd_path);
+}
+
+static void exword_set_sd(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->sd_path);
+    EXWORD_MACHINE(obj)->sd_path = g_strdup(v);
+}
+
+static bool exword_get_sdro(Object *obj, Error **errp)
+{
+    return EXWORD_MACHINE(obj)->sd_ro;
+}
+
+static void exword_set_sdro(Object *obj, bool v, Error **errp)
+{
+    EXWORD_MACHINE(obj)->sd_ro = v;
+}
+
+static char *exword_get_nor(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->nor_path);
+}
+
+static void exword_set_nor(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->nor_path);
+    EXWORD_MACHINE(obj)->nor_path = g_strdup(v);
+}
+
+static char *exword_get_fls0(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->fls0_path);
+}
+
+static void exword_set_fls0(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->fls0_path);
+    EXWORD_MACHINE(obj)->fls0_path = g_strdup(v);
+}
+
+static void exword_get_vram(Object *obj, Visitor *v, const char *name,
+                            void *opaque, Error **errp)
+{
+    uint64_t val = EXWORD_MACHINE(obj)->vram_addr;
+
+    visit_type_uint64(v, name, &val, errp);
+}
+
+static void exword_set_vram(Object *obj, Visitor *v, const char *name,
+                            void *opaque, Error **errp)
+{
+    visit_type_uint64(v, name, &EXWORD_MACHINE(obj)->vram_addr, errp);
+}
+
+static char *exword_get_nand(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->nand_path);
+}
+
+static void exword_set_nand(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->nand_path);
+    EXWORD_MACHINE(obj)->nand_path = g_strdup(v);
+}
+
+static void exword_get_u(Object *obj, Visitor *v, const char *name, void *opaque,
+                         Error **errp)
+{
+    ExwordMachine *m = EXWORD_MACHINE(obj);
+    uint64_t val = !strcmp(name, "fls0-offset") ? m->fls0_off :
+                   !strcmp(name, "nand-class") ? m->nand_class :
+                   !strcmp(name, "nand-spb") ? m->nand_spb :
+                   !strcmp(name, "nand-id") ? m->nand_id : m->nor_mb;
+
+    visit_type_uint64(v, name, &val, errp);
+}
+
+static void exword_set_u(Object *obj, Visitor *v, const char *name, void *opaque,
+                         Error **errp)
+{
+    ExwordMachine *m = EXWORD_MACHINE(obj);
+    uint64_t val;
+
+    if (!visit_type_uint64(v, name, &val, errp)) {
+        return;
+    }
+    if (!strcmp(name, "fls0-offset")) {
+        m->fls0_off = val;
+        m->fls0_off_set = true;
+    } else if (!strcmp(name, "nand-class")) {
+        m->nand_class = val;
+    } else if (!strcmp(name, "nand-spb")) {
+        m->nand_spb = val;
+    } else if (!strcmp(name, "nand-id")) {
+        m->nand_id = val;
+    } else {
+        m->nor_mb = val;
+    }
+}
+
 static void exword_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -3066,6 +3975,44 @@ static void exword_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "usbbridge", exword_get_usb, exword_set_usb);
     object_class_property_set_description(oc, "usbbridge",
         "Chardev id that carries the USB host bridge protocol");
+    object_class_property_add_str(oc, "nor", exword_get_nor, exword_set_nor);
+    object_class_property_set_description(oc, "nor",
+        "Raw NOR image (32 or 64 MiB, see nor-size): CFI flash with real command cycles, changes persist");
+    object_class_property_add(oc, "nor-size", "uint64", exword_get_u, exword_set_u,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "nor-size",
+        "NOR size in MiB: 32 (EX-word, default) or 64 (fx-CP400 layout)");
+    object_class_property_add_str(oc, "fls0", exword_get_fls0, exword_set_fls0);
+    object_class_property_set_description(oc, "fls0",
+        "Flash storage (Fugue \\fls0) image copied into the NOR at fls0-offset");
+    object_class_property_add(oc, "fls0-offset", "uint64", exword_get_u, exword_set_u,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "fls0-offset",
+        "Chip offset of the fls0 overlay (default 0x1A20000, the Fugue volume)");
+    object_class_property_add(oc, "vram", "uint64", exword_get_vram, exword_set_vram,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "vram",
+        "classpad: scan out a 320x528 RGB565 big-endian framebuffer from this "
+        "physical address (e.g. 0x0c000000) instead of the LCD controller");
+    object_class_property_add_str(oc, "nand", exword_get_nand, exword_set_nand);
+    object_class_property_set_description(oc, "nand",
+        "Raw NAND image behind FLCTL: linear 528-byte sectors (512 main + 16 spare)");
+    object_class_property_add(oc, "nand-class", "uint64", exword_get_u, exword_set_u,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "nand-class",
+        "FLADR encoding class: 5 (A8500: 8 sectors/page), 6 (16/page) or 4 (4/page)");
+    object_class_property_add(oc, "nand-spb", "uint64", exword_get_u, exword_set_u,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "nand-spb",
+        "512+16 byte sectors per erase block (A8500 1024, D6600 snapshot 2048)");
+    object_class_property_add(oc, "nand-id", "uint64", exword_get_u, exword_set_u,
+                              NULL, NULL);
+    object_class_property_add_str(oc, "sd", exword_get_sd, exword_set_sd);
+    object_class_property_set_description(oc, "sd",
+        "Raw image file used as the SD card in the SDHI slot");
+    object_class_property_add_bool(oc, "sd-ro", exword_get_sdro, exword_set_sdro);
+    object_class_property_set_description(oc, "sd-ro",
+        "Open the SD image as a throw-away snapshot (writes are discarded)");
     object_class_property_add_bool(oc, "btu", exword_get_btu, exword_set_btu);
     object_class_property_set_description(oc, "btu",
         "Decode the SH-Mobile Java BTU hand-off instruction J_JP @Rn");
@@ -3078,9 +4025,29 @@ static const TypeInfo exword_type = {
     .class_init = exword_class_init,
 };
 
+static void classpad_instance_init(Object *obj)
+{
+    EXWORD_MACHINE(obj)->cp = true;
+}
+
+static void classpad_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Casio fx-CP400 / ClassPad II (SH7305, HH3 apps)";
+}
+
+static const TypeInfo classpad_type = {
+    .name = TYPE_CLASSPAD_MACHINE,
+    .parent = TYPE_EXWORD_MACHINE,
+    .instance_init = classpad_instance_init,
+    .class_init = classpad_class_init,
+};
+
 static void exword_register_types(void)
 {
     type_register_static(&exword_type);
+    type_register_static(&classpad_type);
 }
 
 type_init(exword_register_types)
