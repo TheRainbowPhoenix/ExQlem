@@ -510,8 +510,10 @@ static void tmu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     if (off == 4) {
         tmu_start(&m->tmu[0], v & 1);
         tmu_start(&m->tmu[1], v & 2);
-        if (!m->tmu[2].running) {
-            tmu_start(&m->tmu[2], true);   /* clemu: timer 2 always runs */
+        if (m->have_kernel) {
+            tmu_start(&m->tmu[2], v & 4);
+        } else if (!m->tmu[2].running) {
+            tmu_start(&m->tmu[2], true);   /* stock OS compatibility */
         }
         return;
     }
@@ -536,8 +538,9 @@ static void tmu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         }
         c->tpsc = v & 7;
         c->unie = v & 0x20;
-        if (c->unie) {
-            /* clemu hack: auto-start and unmask kernel tick channels */
+        if (c->unie && !m->have_kernel) {
+            /* Stock OS compatibility only. Bare-metal drivers explicitly
+             * configure priorities, callbacks and TSTR before starting. */
             const ExwIntr *t = &exw_intr_table[c->intr];
             m->imr[t->imr_reg] &= ~(1 << t->imr_shift);
             if (!c->running) {
@@ -545,6 +548,13 @@ static void tmu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
                 c->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             }
             intc_update(m);
+        }
+        /* The interrupt is level-sensitive to UNIE && UNF, not latched
+         * forever when UNIE is cleared with UNF still set. */
+        if (c->unie && c->unf) {
+            intr_raise(m, c->intr);
+        } else {
+            intr_ack(m, c->intr);
         }
         break;
     }
@@ -2326,6 +2336,8 @@ static void rtct_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         c->unie = v & 1;
         if (c->unie && c->unf) {
             intr_raise(m, c->intr);
+        } else {
+            intr_ack(m, c->intr);
         }
         break;
     }
@@ -3822,7 +3834,7 @@ static void exword_init(MachineState *machine)
         c->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tmu_cb, c);
     }
     m->tmu[0].tcnt = m->tmu[1].tcnt = 0xffffffff;
-    m->tmu[2].running = true;
+    m->tmu[2].running = !m->have_kernel;
     m->tmu[2].last_ns = 0;
     tmu_resched(&m->tmu[2]);
     m->cmt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cmt_cb, m);
