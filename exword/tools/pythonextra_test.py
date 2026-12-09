@@ -9,6 +9,12 @@ import tempfile
 import time
 
 
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
 class Qmp:
     def __init__(self, path):
         self.socket = socket.socket(socket.AF_UNIX)
@@ -33,8 +39,22 @@ class Qmp:
             if "return" in result:
                 return result["return"]
 
+    def hmp(self, command):
+        return self.call("human-monitor-command", **{"command-line": command})
+
     def key(self, key):
-        self.call("send-key", keys=[{"type": "qcode", "data": key}], **{"hold-time": 150})
+        # Direct press/release, as in the passing ClassPad hardware test.
+        def event(down):
+            self.call("input-send-event", events=[{"type": "key", "data": {
+                "down": down, "key": {"type": "qcode", "data": key}}}])
+        event(True)
+        try:
+            time.sleep(.15)
+            return {"key": key, "matrix": self.hmp("xp /6hx 0x044b0000"),
+                    "status": self.hmp("xp /1hx 0x044b0014"),
+                    "registers": self.hmp("info registers")}
+        finally:
+            event(False)
 
     def close(self):
         self.stream.close()
@@ -68,11 +88,14 @@ def main():
     parser.add_argument("--qemu", type=Path, required=True)
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--unmask-interrupts", action="store_true",
+                        help="Diagnostic only: clear SR.IMASK via GDB after guest file enumeration")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     serial = out / "serial.log"
-    report = {"status": "not_started", "opened_fixture": False, "marker_pixels": False}
+    report = {"status": "not_started", "opened_fixture": False, "marker_pixels": False,
+              "diagnostic_unmask": args.unmask_interrupts, "key_events": []}
     qmp = None
     with tempfile.TemporaryDirectory(prefix="pe-qmp-") as tmp:
         sock = Path(tmp) / "qmp"
@@ -80,6 +103,9 @@ def main():
                "-kernel", str(args.kernel.resolve()), "-display", "none",
                "-monitor", "none", "-serial", "file:" + str(serial),
                "-qmp", "unix:" + str(sock) + ",server=on,wait=off", "-no-reboot"]
+        gdb_port = free_port()
+        if args.unmask_interrupts:
+            cmd += ["-gdb", f"tcp:127.0.0.1:{gdb_port}"]
         report["command"] = cmd
         with (out / "stderr.log").open("wb") as err:
             proc = subprocess.Popen(cmd, stdout=err, stderr=err)
@@ -100,11 +126,28 @@ def main():
                 qmp = Qmp(sock)
                 time.sleep(.5)
                 qmp.call("screendump", filename=str(out / "before.ppm"))
+                report["initial_registers"] = qmp.hmp("info registers")
+                report["initial_key_matrix"] = qmp.hmp("xp /6hx 0x044b0000")
+                if args.unmask_interrupts:
+                    # This deliberately changes the guest state, so it is never
+                    # counted as a normal unmodified-boot integration pass.
+                    probe = subprocess.run(
+                        ["gdb-multiarch", "--batch", "--nx",
+                         "-ex", "set architecture sh4", "-ex", "set endian big",
+                         "-ex", f"target remote 127.0.0.1:{gdb_port}",
+                         "-ex", "p/x $sr",
+                         "-ex", "set $sr = $sr & ~0xf0",
+                         "-ex", "p/x $sr", "-ex", "detach"],
+                        capture_output=True, text=True, timeout=15)
+                    (out / "gdb-unmask.txt").write_text(probe.stdout + probe.stderr)
+                    if probe.returncode:
+                        raise RuntimeError("Unable to perform GDB interrupt-mask experiment")
+                    report["registers_after_unmask"] = qmp.hmp("info registers")
                 # The only selectable file is hello.py. Move focus down and
                 # press the ClassPad EXE key; also try direct EXE if needed.
                 for keys in (("ret",), ("down", "ret")):
                     for key in keys:
-                        qmp.key(key)
+                        report['key_events'].append(qmp.key(key))
                         time.sleep(.4)
                     deadline = time.monotonic() + 12
                     while time.monotonic() < deadline and proc.poll() is None:
@@ -124,7 +167,7 @@ def main():
                     if report["marker_pixels"]:
                         break
                 if not report["marker_pixels"]:
-                    report["status"] = "opened_without_marker" if report["opened_fixture"] else "input_not_delivered"
+                    report["status"] = "opened_without_marker" if report["opened_fixture"] else "no_guest_file_open"
             except Exception as exc:
                 report["error"] = str(exc)
             finally:

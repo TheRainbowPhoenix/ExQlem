@@ -603,7 +603,7 @@ jobs:
       - name: Install runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libslirp0 libjpeg-turbo8 libgtk-3-0t64 libepoxy0 libpixman-1-0
+          sudo apt-get install -y libslirp0 libjpeg-turbo8 libgtk-3-0t64 libepoxy0 libpixman-1-0 gdb-multiarch
 
       - name: Download this run's Linux emulator
         uses: actions/download-artifact@v4
@@ -652,6 +652,7 @@ jobs:
             --out build/pythonextra/list --timeout 40
 
       - name: Execute a Python fixture and verify guest-rendered pixels
+        id: pe-execute
         if: ${{ !cancelled() && (steps.pe-list.outcome == 'success' || steps.pe-list.outcome == 'failure') }}
         run: |
           set -e
@@ -666,6 +667,16 @@ jobs:
             --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
             --kernel build/pythonextra/execute.elf \
             --out build/pythonextra/execute
+
+      - name: Diagnose masked guest interrupts (separate experiment)
+        if: ${{ !cancelled() && steps.pe-execute.outcome == 'failure' }}
+        continue-on-error: true
+        run: |
+          python3 exword/tools/pythonextra_test.py \
+            --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
+            --kernel build/pythonextra/execute.elf \
+            --out build/pythonextra/unmask-experiment \
+            --unmask-interrupts
 
       - name: Upload PythonExtra integration evidence
         if: always()
