@@ -101,6 +101,7 @@ struct ExwordMachine {
     MemoryRegion lat[16];
     MemoryRegion io_intc, io_ext, io_tmu, io_cmt, io_i2c, io_port, io_lcd;
     MemoryRegion io_adc, io_rtct, io_dma, io_key, io_rtc, io_ccn, io_ccn_alias, io_unimp, io_unimp2;
+    MemoryRegion io_cpuopm;
 
     /* INTC */
     uint16_t ipr[16];
@@ -282,7 +283,7 @@ static void intr_ack(ExwordMachine *m, int i)
     intc_update(m);
 }
 
-static int exword_vector_cb(void *opaque, int imask)
+static int exword_vector_cb(void *opaque, int imask, int *priority)
 {
     ExwordMachine *m = opaque;
     int best = -1, bestp = 0, i;
@@ -313,6 +314,7 @@ static int exword_vector_cb(void *opaque, int imask)
                   intr_prio(m, INTR_PRI), m->env->in_sleep);
         (void)pri;
     }
+    *priority = bestp;
     return best < 0 ? -1 : exw_intr_table[best].code;
 }
 
@@ -2687,6 +2689,27 @@ static void ccn_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     }
 }
 
+/* SH7305 CPU operation mode. Bit 3 (INTMU) is consumed by the CPU
+ * interrupt entry path. Other bits are retained for driver save/restore. */
+static uint64_t cpuopm_read(void *opaque, hwaddr off, unsigned size)
+{
+    ExwordMachine *m = opaque;
+    return m->env->cpuopm;
+}
+
+static void cpuopm_write(void *opaque, hwaddr off, uint64_t value,
+                         unsigned size)
+{
+    ExwordMachine *m = opaque;
+    m->env->cpuopm = value;
+}
+
+static const MemoryRegionOps cpuopm_ops = {
+    .read = cpuopm_read, .write = cpuopm_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 4, .valid.max_access_size = 4,
+};
+
 static const MemoryRegionOps ccn_ops = {
     .read = ccn_read, .write = ccn_write,
     .endianness = DEVICE_BIG_ENDIAN,
@@ -3787,6 +3810,7 @@ static void exword_init(MachineState *machine)
     memory_region_init_alias(&m->io_ccn_alias, NULL, "exword.ccn-alias",
                              &m->io_ccn, 0, 0x100);
     memory_region_add_subregion(sys, 0xff000000, &m->io_ccn_alias);
+    add_io(m, &m->io_cpuopm, &cpuopm_ops, "exword.cpuopm", 0xff2f0000, 4, 5);
 
     for (i = 0; i < 3; i++) {
         TmuCh *c = &m->tmu[i];

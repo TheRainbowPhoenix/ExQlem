@@ -50,15 +50,19 @@ class Qmp:
         event(True)
         try:
             time.sleep(.15)
-            return {"key": key, "matrix": self.hmp("xp /6hx 0x044b0000"),
+            return {"key": key, "matrix": [self.hmp(f"xp /1hx {0x044b0000 + 2*i:#x}") for i in range(6)],
                     "status": self.hmp("xp /1hx 0x044b0014"),
                     "registers": self.hmp("info registers")}
         finally:
             event(False)
 
     def close(self):
-        self.stream.close()
-        self.socket.close()
+        try:
+            self.stream.close()
+        except OSError:
+            pass
+        finally:
+            self.socket.close()
 
 
 def matches(path):
@@ -127,7 +131,7 @@ def main():
                 time.sleep(.5)
                 qmp.call("screendump", filename=str(out / "before.ppm"))
                 report["initial_registers"] = qmp.hmp("info registers")
-                report["initial_key_matrix"] = qmp.hmp("xp /6hx 0x044b0000")
+                report["initial_key_matrix"] = [qmp.hmp(f"xp /1hx {0x044b0000 + 2*i:#x}") for i in range(6)]
                 if args.unmask_interrupts:
                     # This deliberately changes the guest state, so it is never
                     # counted as a normal unmodified-boot integration pass.
