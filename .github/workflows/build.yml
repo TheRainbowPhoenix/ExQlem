@@ -84,6 +84,19 @@ jobs:
           path: .ccache
           key: exqlem-ccache-linux-x86_64-qemu-10.1.0-${{ github.sha }}
 
+      - name: Package ExQlem
+        run: |
+          DESTDIR="$PWD/staging" ninja -C build install
+          tar -czf ExQlem-linux-x86_64.tar.gz \
+            -C staging/usr .
+
+      - name: Upload compiled emulator
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-linux-x86_64
+          path: ExQlem-linux-x86_64.tar.gz
+          if-no-files-found: error
+
       - name: "Verify machines (one binary, exword and classpad)"
         run: |
           ./build/qemu-system-sh4eb --version
@@ -112,18 +125,6 @@ jobs:
         run: |
           python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb --machine classpad
           python3 exword/tools/cptest.py --qemu build/qemu-system-sh4eb
-
-      - name: Package ExQlem
-        run: |
-          DESTDIR="$PWD/staging" ninja -C build install
-          tar -czf ExQlem-linux-x86_64.tar.gz \
-            -C staging/usr .
-
-      - name: Upload compiled emulator
-        uses: actions/upload-artifact@v7
-        with:
-          name: ExQlem-linux-x86_64
-          path: ExQlem-linux-x86_64.tar.gz
 
       - name: Upload Linux diagnostics
         if: failure()
@@ -282,9 +283,33 @@ jobs:
           pacman -Q > dist/ExQlem-windows-x86_64/BUILD-PACKAGES.txt
           git rev-parse HEAD > dist/ExQlem-windows-x86_64/SOURCE_COMMIT
 
+      - name: Archive Windows distribution
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/ExQlem-windows-x86_64 -DestinationPath dist/ExQlem-windows-x86_64.zip
+          $hash = (Get-FileHash dist/ExQlem-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  ExQlem-windows-x86_64.zip" | Set-Content dist/SHA256SUMS-windows -Encoding ascii
+
+      - name: Upload Windows emulator
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-windows-x86_64
+          path: |
+            dist/ExQlem-windows-x86_64.zip
+            dist/SHA256SUMS-windows
+          if-no-files-found: error
+
+      - name: Install debugger for Windows startup diagnostics
+        shell: msys2 {0}
+        continue-on-error: true
+        run: |
+          set -e
+          pacman -S --needed --noconfirm mingw-w64-x86_64-gdb
+          echo "EXQLEM_GDB=$(cygpath -w /mingw64/bin/gdb.exe)" >> "$GITHUB_ENV"
+
       - name: Verify packaged emulator without MSYS2 on PATH
         shell: pwsh -NoLogo -NoProfile -NonInteractive -Command ". '{0}'"
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: |
           $ErrorActionPreference = 'Stop'
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
@@ -328,6 +353,41 @@ jobs:
               $errTask = $process.StandardError.ReadToEndAsync()
               $finished = $process.WaitForExit(30000)
               if (-not $finished) {
+                # Capture a native backtrace while the hung process is still alive.
+                # This is best-effort; neither GDB nor its output may block CI.
+                if ($env:EXQLEM_GDB -and (Test-Path $env:EXQLEM_GDB)) {
+                  $debugger = $null
+                  try {
+                    $debugInfo = [System.Diagnostics.ProcessStartInfo]::new()
+                    $debugInfo.FileName = $env:EXQLEM_GDB
+                    $debugInfo.UseShellExecute = $false
+                    $debugInfo.CreateNoWindow = $true
+                    $debugInfo.RedirectStandardInput = $true
+                    $debugInfo.RedirectStandardOutput = $true
+                    $debugInfo.RedirectStandardError = $true
+                    foreach ($arg in @('--batch', '--nx', '-iex', 'set auto-load off', '-ex', 'set debuginfod enabled off', '-ex', 'set pagination off', '-p', "$($process.Id)", '-ex', 'info threads', '-ex', 'thread apply all bt', '-ex', 'detach')) {
+                      $debugInfo.ArgumentList.Add($arg)
+                    }
+                    $debugger = [System.Diagnostics.Process]::Start($debugInfo)
+                    $debugger.StandardInput.Close()
+                    $debugOut = $debugger.StandardOutput.ReadToEndAsync()
+                    $debugErr = $debugger.StandardError.ReadToEndAsync()
+                    if (-not $debugger.WaitForExit(15000)) {
+                      $debugger.Kill($true)
+                      [void]$debugger.WaitForExit(5000)
+                    }
+                    [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($debugOut, $debugErr), 2000)
+                    if ($debugOut.IsCompletedSuccessfully) { [IO.File]::WriteAllText((Join-Path $logDir "$Name.gdb.txt"), $debugOut.Result) }
+                    if ($debugErr.IsCompletedSuccessfully) { [IO.File]::WriteAllText((Join-Path $logDir "$Name.gdb.stderr.txt"), $debugErr.Result) }
+                  } catch {
+                    Write-Warning "Unable to capture GDB backtrace: $_"
+                  } finally {
+                    if ($null -ne $debugger) {
+                      if (-not $debugger.HasExited) { $debugger.Kill($true) }
+                      $debugger.Dispose()
+                    }
+                  }
+                }
                 try { $process.Kill($true) } catch { if (-not $process.HasExited) { throw } }
                 if (-not $process.WaitForExit(5000)) { throw "Unable to terminate QEMU $Name" }
               }
@@ -356,22 +416,6 @@ jobs:
           if (-not ($machines -match '^classpad\s')) { throw 'ClassPad machine not registered' }
           $displays = Invoke-QemuCheck -Name displays -Arguments @('-display', 'help')
           if (-not ($displays -match '^\s*sdl\s*$')) { throw 'SDL display not registered' }
-
-      - name: Archive Windows distribution
-        shell: pwsh
-        run: |
-          Compress-Archive -Path dist/ExQlem-windows-x86_64 -DestinationPath dist/ExQlem-windows-x86_64.zip
-          $hash = (Get-FileHash dist/ExQlem-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  ExQlem-windows-x86_64.zip" | Set-Content dist/SHA256SUMS-windows -Encoding ascii
-
-      - name: Upload Windows emulator
-        uses: actions/upload-artifact@v7
-        with:
-          name: ExQlem-windows-x86_64
-          path: |
-            dist/ExQlem-windows-x86_64.zip
-            dist/SHA256SUMS-windows
-          if-no-files-found: error
 
       - name: Upload Windows diagnostics
         if: failure()
