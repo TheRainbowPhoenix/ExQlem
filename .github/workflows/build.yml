@@ -604,7 +604,7 @@ jobs:
       - name: Install runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libslirp0 libjpeg-turbo8 libgtk-3-0t64 libepoxy0 libpixman-1-0 gdb-multiarch
+          sudo apt-get install -y libslirp0 libjpeg-turbo8 libgtk-3-0t64 libepoxy0 libpixman-1-0 gcc-sh4-linux-gnu binutils-sh4-linux-gnu make
 
       - name: Download this run's Linux emulator
         uses: actions/download-artifact@v4
@@ -621,17 +621,17 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: TheRainbowPhoenix/pythonextra-nativetest
-          ref: 097055daef325b8350d096bbe8c30ba3462c8e02
+          ref: 30c0de53128dea31f8865482fabb6cbb74745253
           path: artifacts/native
           persist-credentials: false
 
-      - name: Download known-good synthetic firmware and real HH3
+      - name: Build pinned synthetic firmware and download real HH3
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 48416634710 -R TheRainbowPhoenix/pythonextra-nativetest -n pythonextra-native-evidence -D artifacts/firmware
+          make -C artifacts/native all
           gh run download 48412298667 -R TheRainbowPhoenix/PythonExtra -n PythonExtra.hh3 -D artifacts/pythonextra
-          test -s artifacts/firmware/firmware.elf
+          test -s artifacts/native/build/firmware.elf
           test -s artifacts/pythonextra/PythonExtra.hh3
 
       - name: Check real HH3 file enumeration on ClassPad
@@ -640,14 +640,11 @@ jobs:
           set -e
           mkdir -p build/pythonextra
           python3 artifacts/native/tools/pack.py \
-            --firmware artifacts/firmware/firmware.elf \
+            --firmware artifacts/native/build/firmware.elf \
             --hh3 artifacts/pythonextra/PythonExtra.hh3 \
             --root artifacts/native/fixtures/root \
             --out build/pythonextra/list.elf
-          # The pinned upstream harness predates the ClassPad machine.
-          sed 's/"-M","exword"/"-M","classpad,vram=0x0c000000"/' artifacts/native/tools/run.py > build/pythonextra/run-classpad.py
-          grep -q '"-M","classpad,vram=0x0c000000"' build/pythonextra/run-classpad.py
-          python3 build/pythonextra/run-classpad.py \
+          python3 artifacts/native/tools/run.py \
             --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
             --kernel build/pythonextra/list.elf \
             --out build/pythonextra/list --timeout 40
@@ -657,27 +654,16 @@ jobs:
         if: ${{ !cancelled() && (steps.pe-list.outcome == 'success' || steps.pe-list.outcome == 'failure') }}
         run: |
           set -e
-          mkdir -p build/pythonextra/fixture
-          cp exword/test/pythonextra/hello.py build/pythonextra/fixture/hello.py
+          mkdir -p build/pythonextra
           python3 artifacts/native/tools/pack.py \
-            --firmware artifacts/firmware/firmware.elf \
+            --firmware artifacts/native/build/firmware.elf \
             --hh3 artifacts/pythonextra/PythonExtra.hh3 \
-            --root build/pythonextra/fixture \
+            --root artifacts/native/fixtures/execute \
             --out build/pythonextra/execute.elf
-          python3 exword/tools/pythonextra_test.py \
+          python3 artifacts/native/tools/execute.py \
             --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
             --kernel build/pythonextra/execute.elf \
             --out build/pythonextra/execute
-
-      - name: Diagnose masked guest interrupts (separate experiment)
-        if: ${{ !cancelled() && steps.pe-execute.outcome == 'failure' }}
-        continue-on-error: true
-        run: |
-          python3 exword/tools/pythonextra_test.py \
-            --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
-            --kernel build/pythonextra/execute.elf \
-            --out build/pythonextra/unmask-experiment \
-            --unmask-interrupts
 
       - name: Upload PythonExtra integration evidence
         if: always()
