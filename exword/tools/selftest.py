@@ -3,7 +3,7 @@
 
     tools/selftest.py [--qemu path/to/qemu-system-sh4eb] [serial] [ubc] [btu]
 """
-import argparse, os, socket, subprocess, sys, time
+import argparse, os, re, socket, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST = os.path.join(HERE, '..', 'test')
@@ -38,10 +38,13 @@ def run(qemu, name, machine_opts='', send=None, timeout=60, machine='exword'):
             for ch in send:
                 sock.sendall(bytes([ch])); time.sleep(0.05)
             sent = True
-        if b'DONE' in out:
-            time.sleep(0.2)
-            try: out += sock.recv(4096)
-            except OSError: pass
+        # A TCP recv may split the DONE line at any byte. Keep receiving
+        # until the full result (including counters) and newline arrive.
+        if name == 'serial':
+            complete = b'SCIF DONE\r\n' in out or b'SCIF DONE\n' in out
+        else:
+            complete = re.search(rb'(?m)^[^\r\n]+ DONE pass=0x[0-9a-f]{8} fail=0x[0-9a-f]{8}\r?\n', out)
+        if complete:
             break
     p.kill(); p.wait()
     return out.decode(errors='replace').replace('\r', '')
