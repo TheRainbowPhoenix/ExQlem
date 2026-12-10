@@ -244,6 +244,20 @@ static void sdl_grab_start(struct sdl2_console *scon)
     if (!con || !qemu_console_is_graphic(con)) {
         return;
     }
+    /* Absolute pointer devices (ClassPad/EX-word touchscreens) already
+     * receive window-local coordinates. Never confine the desktop pointer
+     * or keyboard for them in a window. Relative mice and fullscreen keep
+     * the existing QEMU grab behavior. */
+    if (!gui_fullscreen && qemu_input_is_absolute(con)) {
+        if (gui_grab) {
+            SDL_SetWindowGrab(scon->real_window, SDL_FALSE);
+            gui_grab = 0;
+            sdl_update_caption(scon);
+        }
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        sdl_show_cursor(scon);
+        return;
+    }
     /*
      * If the application is not active, do not try to enter grab state. This
      * prevents 'SDL_WM_GrabInput(SDL_GRAB_ON)' from blocking all the
