@@ -532,7 +532,7 @@ jobs:
           import sys
           sys.path.insert(0, 'exword/tools')
           from cptest import DONE, passed
-          line = b'CP DONE pass=0x00000008 fail=0x00000000\r\n'
+          line = b'CP DONE pass=0x00000009 fail=0x00000000\r\n'
           assert all(not DONE.search(line[:i]) for i in range(len(line)))
           assert DONE.search(line)
           assert passed(line.decode())
