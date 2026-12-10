@@ -37,7 +37,7 @@ def ppm(path):
 DONE = re.compile(rb'(?m)^CP DONE pass=0x[0-9a-f]{8} fail=0x[0-9a-f]{8}\r?\n')
 
 def passed(log):
-    return 'CP DONE pass=0x00000008 fail=0x00000000' in log.splitlines() and 'FAIL' not in log
+    return 'CP DONE pass=0x00000009 fail=0x00000000' in log.splitlines() and 'FAIL' not in log
 
 def run(qemu, opts):
     tmp = tempfile.mkdtemp(); qmp_port = free_port(); port = free_port()
