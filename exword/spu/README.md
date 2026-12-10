@@ -15,6 +15,20 @@ Python is only used by test and upload utilities.
 - `tests/`: differential oracle, instruction/pipeline tests, stock firmware
   routines, optional full-system integration tests and benchmark inputs.
 
+## Integrated ExQlem build
+
+The normal QEMU Meson build compiles and installs the plugin, standalone core
+library and spu-run with the same cached compiler on Linux and Windows when
+plugins are enabled. Pass `--enable-plugins` to configure. The packages contain
+`bin/spu_plugin.so` or `bin/spu_plugin.dll`, respectively. Enable execution with
+`-plugin <absolute-path-to-plugin>`; the plugin is still opt-in. The WASM target
+needs a native device integration instead of a dynamically loaded plugin.
+
+The existing build.yml tests the packaged native library, then runs the pinned
+rend400 fixture through PythonExtra USB on both native platforms. Every run
+chooses a new nonzero immediate color and completion flag and checks the exact
+point mask. No ROM dumps are needed for these CI tests.
+
 ## Build and validate
 
 On Linux install a C compiler, make, pkg-config, GLib development headers

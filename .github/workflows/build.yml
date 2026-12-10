@@ -2,9 +2,9 @@ name: Build ExQlem
 
 on:
   push:
-    branches: [main, fix/ci-sh-toolchain-windows-smoke, feat/scif-dma-audio, feat/scif-fifo-serial, fix/scif-tx-ack, fix/sdl-absolute-no-grab]
+    branches: [main, feat/spu-reference-backend]
   pull_request:
-    branches: [main, fix/ci-sh-toolchain-windows-smoke]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -63,7 +63,7 @@ jobs:
           cd build
           ../configure \
             --target-list=sh4eb-softmmu \
-            --enable-gtk \
+            --enable-gtk --enable-plugins \
             --disable-docs \
             --disable-werror \
             --prefix=/usr
@@ -87,6 +87,9 @@ jobs:
       - name: Package ExQlem
         run: |
           DESTDIR="$PWD/staging" ninja -C build install
+          test -s staging/usr/bin/spu_plugin.so
+          test -s staging/usr/bin/native_core.so
+          test -x staging/usr/bin/spu-run
           tar -czf ExQlem-linux-x86_64.tar.gz \
             -C staging/usr .
 
@@ -161,6 +164,7 @@ jobs:
           install: >-
             base-devel git bzip2
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-make
             mingw-w64-x86_64-ccache
             mingw-w64-x86_64-glib2
             mingw-w64-x86_64-pixman
@@ -196,7 +200,7 @@ jobs:
             --without-default-features \
             --enable-tcg --enable-fdt=internal --enable-pixman \
             --enable-sdl --disable-gtk \
-            --disable-docs --disable-werror --disable-plugins \
+            --disable-docs --disable-werror --enable-plugins \
             --disable-guest-agent \
             --prefix="$prefix" --bindir=bin --datadir=share
 
@@ -240,6 +244,9 @@ jobs:
           queue = list(bindir.glob('*.exe')) + list(bindir.glob('*.dll'))
           assert (bindir / 'qemu-system-sh4eb.exe').is_file(), 'Missing emulator'
           assert (bindir / 'qemu-system-sh4ebw.exe').is_file(), 'Missing GUI emulator'
+          assert (bindir / 'spu_plugin.dll').is_file(), 'Missing SPU2 plugin'
+          assert (bindir / 'native_core.dll').is_file(), 'Missing SPU2 core'
+          assert (bindir / 'spu-run.exe').is_file(), 'Missing standalone SPU2 runner'
           # sdl2-compat loads SDL3.dll via LoadLibrary, not a PE import.
           # Seed the recursive dependency scan with this runtime dependency.
           for name in ('SDL2.dll', 'SDL3.dll'):
@@ -542,6 +549,16 @@ jobs:
           print('Complete serial record regression passed')
           PY
 
+      - name: SPU2 core regression (packaged Linux library)
+        run: |
+          python3 exword/spu/tests/run_core_tests.py --library artifacts/exqlem/bin/native_core.so --out build/spu-tests
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ExQlem-SPU2-linux-results
+          path: build/spu-tests/
+          if-no-files-found: warn
+
       - name: SH4AL-DSP raw-opcode regression
         run: |
           python3 exword/tools/dsptest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine classpad
@@ -562,7 +579,7 @@ jobs:
 
   baremetal-windows:
     name: Windows bare-metal hardware tests
-    needs: [build-windows, prepare-sh-tests]
+    needs: [build-windows, prepare-sh-tests, pythonextra-native]
     if: ${{ !cancelled() && needs.prepare-sh-tests.result == 'success' && needs.build-windows.result == 'success' }}
     runs-on: windows-2022
     timeout-minutes: 15
@@ -581,6 +598,17 @@ jobs:
       - name: Unpack native Windows emulator
         shell: pwsh
         run: Expand-Archive artifacts/exqlem/ExQlem-windows-x86_64.zip -DestinationPath artifacts/exqlem
+      - name: SPU2 core regression (packaged Windows library)
+        shell: pwsh
+        run: |
+          python exword/spu/tests/run_core_tests.py --library artifacts/exqlem/ExQlem-windows-x86_64/bin/native_core.dll --out build/spu-tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ExQlem-SPU2-windows-results
+          path: build/spu-tests/
+          if-no-files-found: warn
       - name: SH4AL-DSP raw-opcode regression
         shell: pwsh
         run: |
@@ -612,6 +640,30 @@ jobs:
           python exword/tools/selftest.py --qemu $qemu --machine classpad serial ubc btu sd norfl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python exword/tools/cptest.py --qemu $qemu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-SPU2-PythonExtra-fixture
+          path: artifacts/spu-fixture
+      - uses: actions/checkout@v7
+        with:
+          repository: mergmann/spu-tools
+          ref: 2acb657a3c449c6bca7ebd49d4ebc15814bbc69e
+          path: artifacts/spu-tools
+          persist-credentials: false
+      - name: SPU2 PythonExtra USB renderer (Windows)
+        shell: pwsh
+        run: |
+          $bin = 'artifacts/exqlem/ExQlem-windows-x86_64/bin'
+          python exword/spu/tests/run_rend400.py --qemu "$bin/qemu-system-sh4eb.exe" --plugin "$bin/spu_plugin.dll" --kernel artifacts/spu-fixture/spu-usb.elf --spu-tools artifacts/spu-tools --out build/spu-render
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ExQlem-SPU2-windows-render
+          path: build/spu-render/
+          if-no-files-found: warn
 
   pythonextra-native:
     name: PythonExtra native ClassPad integration
@@ -620,7 +672,7 @@ jobs:
     # integration when a later self-test fails.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
@@ -661,6 +713,27 @@ jobs:
           gh run download 48412298667 -R TheRainbowPhoenix/PythonExtra -n PythonExtra.hh3 -D artifacts/pythonextra
           test -s artifacts/native/build/firmware.elf
           test -s artifacts/pythonextra/PythonExtra.hh3
+
+      - name: Pack shared SPU USB guest fixture
+        run: |
+          mkdir -p build/spu-fixture/root
+          cp exword/spu/tools/hello.py build/spu-fixture/root/
+          python3 artifacts/native/tools/pack.py \
+            --firmware artifacts/native/build/firmware.elf \
+            --hh3 artifacts/pythonextra/PythonExtra.hh3 \
+            --root build/spu-fixture/root \
+            --out build/spu-fixture/spu-usb.elf
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-SPU2-PythonExtra-fixture
+          path: build/spu-fixture/spu-usb.elf
+          if-no-files-found: error
+      - uses: actions/checkout@v7
+        with:
+          repository: mergmann/spu-tools
+          ref: 2acb657a3c449c6bca7ebd49d4ebc15814bbc69e
+          path: artifacts/spu-tools
+          persist-credentials: false
 
       - name: Verify ClassPad synthetic filesystem capacity
         run: |
@@ -728,6 +801,15 @@ jobs:
             --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
             --kernel build/pythonextra/execute.elf \
             --out build/pythonextra/execute
+
+      - name: SPU2 PythonExtra USB renderer (Linux)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 exword/spu/tests/run_rend400.py \
+            --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
+            --plugin artifacts/exqlem/bin/spu_plugin.so \
+            --kernel build/spu-fixture/spu-usb.elf \
+            --spu-tools artifacts/spu-tools --out build/pythonextra/spu-render
 
       - name: Upload PythonExtra integration evidence
         if: always()

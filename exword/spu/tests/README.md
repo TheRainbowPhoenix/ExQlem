@@ -30,7 +30,9 @@ explicitly. Set `PYTHONPATH=$PWD/tools` for the integration helpers.
 ```sh
 export PYTHONPATH=$PWD/tools
 python tests/run_xy.py --qemu /path/to/qemu-system-sh4eb --kernel /path/to/template.elf --out build/xy --plugin
-python tests/run_rend400.py --qemu /path/to/qemu-system-sh4eb --kernel /path/to/usb-ready.elf --spu-tools /path/to/spu-tools --out build/render --chunk 512
+python tests/run_rend400.py --qemu /path/to/qemu-system-sh4eb --plugin /path/to/spu_plugin.so --kernel /path/to/usb-ready.elf --spu-tools /path/to/spu-tools --out build/render
+# The recorded --seed reproduces the chosen color and completion flag.
+# Use upstream mergmann/spu-tools at 2acb657a3c449c6bca7ebd49d4ebc15814bbc69e.
 python tests/hh3_smoke.py --kind comm --qemu /path/to/qemu-system-sh4eb --kernel /path/to/spucomm.elf --out build/hh3
 ```
 

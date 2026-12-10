@@ -20,7 +20,10 @@ class Insn(C.Structure):
     _fields_=[('word',U),('m',Move*2),('opm',Move*2)]
 class Effect(C.Structure):
     _fields_=[(s,U) for s in ('sp','addr','value','aux')]+[('cycle',Q)]
-lib=C.CDLL(str(Path(__file__).resolve().parents[1] / 'native_core.so'))
+library = os.environ.get('SPU_CORE_LIBRARY')
+if library is None:
+    library = Path(__file__).resolve().parents[1] / ('native_core.dll' if os.name == 'nt' else 'native_core.so')
+lib = C.CDLL(str(Path(library).resolve()))
 def bind(name,ret,*args):
     f=getattr(lib,'spu_'+name);f.argtypes=args;f.restype=ret;return f
 new=bind('new',P);free=bind('free',None,P);insn=bind('insn',None,P,U,C.POINTER(Insn));load=bind('load',None,P,U,C.POINTER(U),U)

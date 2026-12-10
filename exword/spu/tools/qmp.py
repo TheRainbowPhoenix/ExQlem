@@ -6,7 +6,13 @@ from pathlib import Path
 
 class QMP:
     def __init__(self,path):
-        self.s=socket.socket(socket.AF_UNIX);self.s.settimeout(4);self.s.connect(str(path));self.f=self.s.makefile('rwb');self.f.readline();self.call('qmp_capabilities')
+        self.s = socket.create_connection(path, 10) if isinstance(path, tuple) else socket.socket(socket.AF_UNIX)
+        self.s.settimeout(10)
+        if not isinstance(path, tuple):
+            self.s.connect(str(path))
+        self.f = self.s.makefile('rwb')
+        self.f.readline()
+        self.call('qmp_capabilities')
     def call(self,name,**a):
         self.f.write(json.dumps({'execute':name,'arguments':a}).encode()+b'\n');self.f.flush()
         while True:
