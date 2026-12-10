@@ -152,6 +152,7 @@ struct ExwordMachine {
     QEMUTimer *scif_tx_timer;
     uint8_t scif_tx[16];
     bool scif_tx_dma[16];
+    bool scif_tdfe_ack;
     bool scif_strict;
     unsigned scif_ntx;
     int64_t scif_tx_deadline;
@@ -2974,7 +2975,8 @@ static void scif_refresh(ExwordMachine *m)
     static const unsigned ttrg[]={8,4,2,1};
     m->scfsr &= ~(FS_TEND|FS_TDFE);
     if (!m->scif_ntx) m->scfsr |= FS_TEND;
-    if (m->scif_ntx <= ttrg[(m->scfcr>>4)&3]) m->scfsr |= FS_TDFE;
+    if (m->scif_ntx <= ttrg[(m->scfcr>>4)&3] && !m->scif_tdfe_ack)
+        m->scfsr |= FS_TDFE;
     bool dma_tx=false;
     for (int ch=0;ch<6;ch++) {
         if (dma_scif_channel(m,ch) && (m->dchcr[ch]&DMA_DE)) dma_tx=true;
@@ -3117,6 +3119,9 @@ static void scif_tx_cb(void *opaque)
         pos=end;
     }
     m->scif_ntx-=n;
+    /* A new transmit event can reassert the acknowledged FIFO-empty flag.
+     * Do not keep delivering an IRQ in the gap between FIFO drain events. */
+    if (n) m->scif_tdfe_ack=false;
     memmove(m->scif_tx,m->scif_tx+n,m->scif_ntx);
     memmove(m->scif_tx_dma,m->scif_tx_dma+n,
             m->scif_ntx*sizeof(m->scif_tx_dma[0]));
@@ -3190,11 +3195,12 @@ static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         break;
     }
     case 0x10:                                  /* write 0 to clear */
+        if (!(v & FS_TDFE) && m->scif_ntx) m->scif_tdfe_ack=true;
         m->scfsr &= v | 0xff0c;
         break;
     case 0x18:
         m->scfcr = v & 0x7ff;
-        if (v & 4) { m->scif_ntx=0; m->scif_tx_deadline=0; timer_del(m->scif_tx_timer); }
+        if (v & 4) { m->scif_ntx=0; m->scif_tdfe_ack=false; m->scif_tx_deadline=0; timer_del(m->scif_tx_timer); }
         if (v & 2) {                            /* RFRST */
             m->scif_nrx = 0;
         }
@@ -3801,6 +3807,7 @@ static void exword_reset(void *opaque)
     m->scscr=m->scfcr=m->scsmr=m->sclsr=0;
     m->scfsr=FS_TEND|FS_TDFE;
     m->scif_irq=false;
+    m->scif_tdfe_ack=false;
     m->scif_tx_deadline=0;
     m->scif_dma_tx_bytes=0;
     memset(m->dchcr,0,sizeof(m->dchcr));
