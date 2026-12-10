@@ -151,6 +151,8 @@ struct ExwordMachine {
     CharBackend scif_chr, scif_dma_chr;
     QEMUTimer *scif_tx_timer;
     uint8_t scif_tx[16];
+    bool scif_tx_dma[16];
+    bool scif_strict;
     unsigned scif_ntx;
     int64_t scif_tx_deadline;
     uint64_t scif_dma_tx_bytes;
@@ -2978,9 +2980,11 @@ static void scif_refresh(ExwordMachine *m)
         if (dma_scif_channel(m,ch) && (m->dchcr[ch]&DMA_DE)) dma_tx=true;
     }
 
-    irq = ((m->scscr & SCR_RIE) && (m->scfsr & 0x93)) ||
-          (!dma_tx && (m->scscr & SCR_TIE) && (m->scfsr & FS_TDFE)) ||
-          ((m->scscr & SCR_TEIE) && (m->scfsr & 0x90));
+    irq = ((m->scscr & 0x10) && (m->scscr & SCR_RIE) &&
+           (m->scfsr & 0x93)) ||
+          (!dma_tx && (m->scscr & 0x20) && (m->scscr & SCR_TIE) &&
+           (m->scfsr & FS_TDFE)) ||
+          ((m->scscr & 0x10) && (m->scscr & SCR_TEIE) && (m->scfsr & 0x90));
     if (irq != m->scif_irq) {
         m->scif_irq = irq;
         if (irq) {
@@ -3006,8 +3010,14 @@ static uint64_t scif_byte_ns(ExwordMachine *m)
     if (pll & 0x1000) hz*=MAX(1u,(fll&2047u)>>(((fll>>14)&3)==1));
     if (pll & 0x4000) hz*=((frq>>24)&63)+1;
     hz >>= (frq&15)+1;
-    uint64_t denom=4u*(m->scbrr+1u)*(1u<<(2*(m->scsmr&3)));
-    unsigned bits=(m->scsmr&0x80)?8:10;
+    /* Synthetic boot without initialized CPG has the normal 29.4912 MHz
+     * peripheral clock. Synchronous mode uses /4; asynchronous uses /32.
+     * Byte framing is timed but not serialized on physical pins. */
+    if (!frq && !pll && !fll) hz=29491200;
+    bool sync=m->scsmr&0x80;
+    uint64_t denom=(sync?4u:32u)*(m->scbrr+1u)*(1u<<(2*(m->scsmr&3)));
+    unsigned bits=sync?8:(1+((m->scsmr&0x40)?7:8)+
+                         !!(m->scsmr&0x20)+((m->scsmr&8)?2:1));
     return MAX(UINT64_C(1), (NANOSECONDS_PER_SECOND*denom*bits + MAX(hz,1)/2)/MAX(hz,1));
 }
 
@@ -3031,6 +3041,7 @@ static void scif_dma_kick(ExwordMachine *m)
                     uint32_t c=m->dchcr[ch], rpt=DMA_RPT(c);
                     uint8_t b=address_space_ldub(&address_space_memory,
                         m->dsar[ch],MEMTXATTRS_UNSPECIFIED,NULL);
+                    m->scif_tx_dma[m->scif_ntx]=true;
                     m->scif_tx[m->scif_ntx++]=b;
                     int sm=(c>>12)&3;
                     if (sm==1) m->dsar[ch]++;
@@ -3059,6 +3070,8 @@ static void scif_dma_kick(ExwordMachine *m)
                 }
             }
         }
+    }
+    if ((m->scscr&0x20) && !(m->scfcr&4)) {
         if (m->scif_ntx && !timer_pending(m->scif_tx_timer)) {
             /* Advance the original deadline rather than accumulating host
              * timer-dispatch latency on every FIFO batch. Reset the phase
@@ -3080,12 +3093,33 @@ static void scif_tx_cb(void *opaque)
         return;
     }
     unsigned n=MIN(m->scif_ntx,8u);
-    CharBackend *out=m->scif_dma_capture?&m->scif_dma_chr:&m->scif_chr;
-    if (n && qemu_chr_fe_backend_connected(out))
-        qemu_chr_fe_write_all(out,m->scif_tx,n);
-    m->scif_dma_tx_bytes+=n;
+    /* Preserve byte order, including mixed CPU/DMA producers. CPU writes
+     * use serial0; DMA writes use serial1 if present. In loopback, receive
+     * the same transmitted bytes instead of writing to the host. */
+    unsigned pos=0;
+    while (pos<n) {
+        bool dma=m->scif_tx_dma[pos];
+        unsigned end=pos+1;
+        while (end<n && m->scif_tx_dma[end]==dma) end++;
+        CharBackend *out=dma && m->scif_dma_capture?
+            &m->scif_dma_chr:&m->scif_chr;
+        if (m->scfcr&1) {
+            if ((m->scscr&0x10) && !(m->scfcr&2)) {
+                for (unsigned i=pos;i<end;i++) {
+                    if (m->scif_nrx<16) m->scif_rx[m->scif_nrx++]=m->scif_tx[i];
+                    else m->sclsr|=1;
+                }
+            }
+        } else if (qemu_chr_fe_backend_connected(out)) {
+            qemu_chr_fe_write_all(out,m->scif_tx+pos,end-pos);
+        }
+        if (dma) m->scif_dma_tx_bytes+=end-pos;
+        pos=end;
+    }
     m->scif_ntx-=n;
     memmove(m->scif_tx,m->scif_tx+n,m->scif_ntx);
+    memmove(m->scif_tx_dma,m->scif_tx_dma+n,
+            m->scif_ntx*sizeof(m->scif_tx_dma[0]));
     scif_dma_kick(m);
     if (!m->scif_ntx) m->scif_tx_deadline=0;
 }
@@ -3094,6 +3128,7 @@ static int scif_can_read(void *opaque)
 {
     ExwordMachine *m = opaque;
 
+    if (!(m->scscr&0x10) || (m->scfcr&3)) return 0;
     return 16 - m->scif_nrx;
 }
 
@@ -3142,8 +3177,15 @@ static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case 0x08: m->scscr = v & 0xfffb; break;
     case 0x0c: {
         uint8_t c = v;
-        if (qemu_chr_fe_backend_connected(&m->scif_chr)) {
-            qemu_chr_fe_write_all(&m->scif_chr, &c, 1);
+        if (m->scscr&0x20) {
+            if (!(m->scfcr&4) && m->scif_ntx<16) {
+                m->scif_tx_dma[m->scif_ntx]=false;
+                m->scif_tx[m->scif_ntx++]=c;
+            }
+        } else if (!m->scif_strict &&
+                   qemu_chr_fe_backend_connected(&m->scif_chr)) {
+            /* Legacy native-test firmware writes diagnostics with TE off. */
+            qemu_chr_fe_write_all(&m->scif_chr,&c,1);
         }
         break;
     }
@@ -3165,6 +3207,8 @@ static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         m->scif_tx_deadline=0;
     }
     scif_dma_kick(m);
+    if ((off==0x08 || off==0x18) && scif_can_read(m)>0)
+        qemu_chr_fe_accept_input(&m->scif_chr);
 }
 
 static const MemoryRegionOps scif_ops = {
@@ -3752,6 +3796,10 @@ static void exword_reset(void *opaque)
 
     if (m->scif_tx_timer) timer_del(m->scif_tx_timer);
     m->scif_ntx=0;
+    m->scif_nrx=0;
+    m->scscr=m->scfcr=m->scsmr=m->sclsr=0;
+    m->scfsr=FS_TEND|FS_TDFE;
+    m->scif_irq=false;
     m->scif_tx_deadline=0;
     m->scif_dma_tx_bytes=0;
     memset(m->dchcr,0,sizeof(m->dchcr));
@@ -4221,6 +4269,15 @@ static void exword_set_u(Object *obj, Visitor *v, const char *name, void *opaque
     }
 }
 
+static bool exword_get_scif_strict(Object *obj, Error **errp)
+{
+    return EXWORD_MACHINE(obj)->scif_strict;
+}
+static void exword_set_scif_strict(Object *obj, bool v, Error **errp)
+{
+    EXWORD_MACHINE(obj)->scif_strict=v;
+}
+
 static void exword_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -4233,6 +4290,9 @@ static void exword_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = mc->no_cdrom = mc->no_parallel = 1;
     object_class_property_add_str(oc, "dump", exword_get_dump, exword_set_dump);
     object_class_property_add_str(oc, "rom", exword_get_rom, exword_set_rom);
+    object_class_property_add_bool(oc,"scif-strict",exword_get_scif_strict,exword_set_scif_strict);
+    object_class_property_set_description(oc,"scif-strict",
+        "Ignore CPU TDR writes when TE is off (disable ROM-free debug bypass)");
     object_class_property_add_str(oc, "usbbridge", exword_get_usb, exword_set_usb);
     object_class_property_set_description(oc, "usbbridge",
         "Chardev id that carries the USB host bridge protocol");
