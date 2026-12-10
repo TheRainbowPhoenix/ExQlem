@@ -44,7 +44,8 @@ typedef struct DisasContext {
     uint32_t delayed_pc;
     uint32_t features;
 
-    uint16_t opcode;
+    uint16_t opcode, dsp_word;
+    unsigned insn_bytes;
 
     bool has_movcal;
     bool btu;
@@ -411,6 +412,7 @@ static inline void gen_store_fpr64(DisasContext *ctx, TCGv_i64 t, int reg)
  * Encoding and transfer semantics cross-checked against RuK sh4cc
  * ruk/jcore/dsp.py (CPU73050 tables). Unsupported P/XY and conventional
  * SETRC encodings remain illegal; never decode them as FPU instructions.
+ * The QOAPlay P subset and direct X-slot are handled below.
  */
 static bool dsp_valid_reg(unsigned d)
 {
@@ -465,6 +467,53 @@ static void gen_dsp_movs(DisasContext *ctx)
     } else if (m >= 8) {
         tcg_gen_addi_i32(REG(n), REG(n), size);
     }
+}
+
+/* The first XY slot implemented here is the direct MOVX.W load used by
+ * QOAPlay. Other XY encodings still trap, rather than silently doing NOPs.
+ * Sample memory before P writeback; conditional PCOPY may read old Y0. */
+static bool gen_dsp_qoa_xy(DisasContext *ctx, bool parallel)
+{
+    TCGv value = tcg_temp_new_i32();
+
+    tcg_gen_qemu_ld_i32(value, REG(5), ctx->memidx,
+                       MO_TEUW | UNALIGN(ctx));
+    tcg_gen_shli_i32(value, value, 16);
+    if (parallel) {
+        gen_helper_dsp_pop(tcg_env, tcg_constant_i32(ctx->dsp_word));
+    }
+    tcg_gen_mov_i32(cpu_dsp_regs[10], value);
+    return true;
+}
+
+/* Validate before emitting any state change. This is a deliberately bounded
+ * P-operation implementation, not a claim of full SH4AL-DSP coverage. */
+static bool dsp_pop_supported(unsigned w)
+{
+    unsigned op = w >> 8, d = w & 15;
+    bool dest = d == 5 || d == 7 || (d >= 8 && d <= 12) || d == 14;
+
+    if ((w >> 12) == 4 && !(w & 0x00f3)) {
+        return true; /* standalone PMULS */
+    }
+    if (op >= 0xa5 && op <= 0xa7) {
+        return dest; /* PXOR and conditional variants */
+    }
+    if ((w >> 12) == 6 || (w >> 12) == 7) {
+        return true;
+    }
+    if (op == 0x84) {
+        return d == 0;
+    }
+    if (op == 0x88 || (op >= 0xd9 && op <= 0xdb)) {
+        return dest && !(w & 0x30);
+    }
+    if (op == 0xa8 || (op >= 0xf9 && op <= 0xfb)) {
+        return dest && !(w & 0xc0);
+    }
+    return dest && ((op >= 0x85 && op <= 0x87) ||
+                    (op >= 0xa1 && op <= 0xa3) ||
+                    (op >= 0xb1 && op <= 0xb3));
 }
 
 static void gen_dsp_ldrc(DisasContext *ctx, TCGv value)
@@ -543,7 +592,7 @@ static void gen_dsp_repeat_end(DisasContext *ctx)
     tcg_gen_subi_i32(count, count, 1);
     tcg_gen_deposit_i32(cpu_sr, cpu_sr, count, 16, 12);
     tcg_gen_movcond_i32(TCG_COND_NE, cpu_pc, count, tcg_constant_i32(0),
-        cpu_dsp_rs, tcg_constant_i32(ctx->base.pc_next + 2));
+        cpu_dsp_rs, tcg_constant_i32(ctx->base.pc_next + ctx->insn_bytes));
     gen_save_cpu_state(ctx, false);
     tcg_gen_exit_tb(NULL, 0);
     gen_set_label(skip);
@@ -610,6 +659,24 @@ static void _decode_opc(DisasContext * ctx)
         }
         if ((op & 0xfc00) == 0xf400 && dsp_valid_reg(B7_4)) {
             gen_dsp_movs(ctx);
+            return;
+        }
+        if (op == 0xf244) {
+            gen_dsp_qoa_xy(ctx, false);
+            return;
+        }
+        if (op == 0xf800 || op == 0xfa44) {
+            CHECK_NOT_DELAY_SLOT
+            if (!dsp_pop_supported(ctx->dsp_word) ||
+                (op == 0xfa44 && ctx->dsp_word != 0xfa05)) {
+                goto do_illegal;
+            }
+            if (op == 0xfa44) {
+                gen_dsp_qoa_xy(ctx, true);
+            } else {
+                gen_helper_dsp_pop(tcg_env, tcg_constant_i32(ctx->dsp_word));
+            }
+            ctx->insn_bytes = 4;
             return;
         }
         if ((op & 0xf000) == 0xf000 ||
@@ -2490,8 +2557,19 @@ static void sh4_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
                                                TB_FLAG_DELAY_SLOT_MASK) != 0));
     }
     ctx->opcode = translator_lduw(env, &ctx->base, ctx->base.pc_next);
+    ctx->insn_bytes = 2;
+    if ((ctx->tbflags & TB_FLAG_DSP_MODE) &&
+        (ctx->opcode == 0xf800 || ctx->opcode == 0xfa44) &&
+        !(ctx->envflags & TB_FLAG_DELAY_SLOT_MASK)) {
+        ctx->dsp_word = translator_lduw(env, &ctx->base, ctx->base.pc_next + 2);
+    }
     decode_opc(ctx);
-    ctx->base.pc_next += 2;
+    ctx->base.pc_next += ctx->insn_bytes;
+    if (ctx->base.is_jmp == DISAS_NEXT &&
+        ((ctx->base.pc_next - 1) & TARGET_PAGE_MASK) !=
+        (ctx->base.pc_first & TARGET_PAGE_MASK)) {
+        ctx->base.is_jmp = DISAS_TOO_MANY;
+    }
 }
 
 static void sh4_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)

@@ -547,3 +547,179 @@ void helper_ubc_fetch(CPUSH4State *env, uint32_t pc, uint32_t in_slot)
     }
 #endif
 }
+
+/*
+ * SH4AL-DSP P-operation subset for QOAPlay (fixed-point arithmetic).
+ * Operand fields and DSR selection cross-checked against RuK sh4cc's
+ * DSP model and the QOAPlay assembly. Parallel operands are sampled
+ * before either destination is written. Accumulators have 8 guard bits.
+ */
+static int64_t dsp_read40(CPUSH4State *env, unsigned r)
+{
+    uint32_t v = env->dsp_regs[r];
+    if (r == 5 || r == 7) {
+        return (int64_t)(int8_t)env->dsp_regs[r + 8] * INT64_C(0x100000000) + v;
+    }
+    return (int32_t)v;
+}
+
+static int64_t dsp_wrap40(int64_t v)
+{
+    uint64_t bits = (uint64_t)v & UINT64_C(0xffffffffff);
+    return (int64_t)(bits ^ UINT64_C(0x8000000000)) - INT64_C(0x8000000000);
+}
+
+static void dsp_write40(CPUSH4State *env, unsigned r, int64_t v)
+{
+    env->dsp_regs[r] = (uint32_t)v;
+    if (r == 5 || r == 7) {
+        env->dsp_regs[r + 8] = (int32_t)(int8_t)((uint64_t)v >> 32);
+    }
+}
+
+static int64_t dsp_result(CPUSH4State *env, int64_t exact, bool *overflow)
+{
+    int64_t v = dsp_wrap40(exact);
+    *overflow = v < INT32_MIN || v > INT32_MAX;
+    if ((env->sr & (1u << SR_S)) &&
+        (*overflow || exact != v)) {
+        *overflow = true;
+        return exact < 0 ? INT32_MIN : INT32_MAX;
+    }
+    return v;
+}
+
+static void dsp_flags(CPUSH4State *env, bool carry, int64_t v,
+                      bool overflow, bool gt, bool ge, bool preserve)
+{
+    uint32_t dsr = env->dsp_dsr;
+    bool negative = v < 0, zero = v == 0;
+    bool of = overflow && !(env->sr & (1u << SR_S));
+    bool choices[8] = { carry, negative, zero, of, gt, ge, 0, 0 };
+    dsr = (dsr & ~0xf1u) | choices[(dsr >> 1) & 7] |
+          (of << 4) | (negative << 5) | (zero << 6) | (gt << 7);
+    if (dsr & 0xf00) {
+        if (dsr & 0x100) {
+            unsigned select = (dsr >> 9) & 7;
+            env->sr_t = choices[select] ||
+                (select == 3 && overflow && (env->sr & (1u << SR_S)));
+        }
+        if (!preserve) {
+            dsr &= ~0xf000u;
+        }
+        dsr |= (overflow << 12) | (negative << 13) | (zero << 14) | (gt << 15);
+    }
+    env->dsp_dsr = dsr;
+}
+
+void helper_dsp_pop(CPUSH4State *env, uint32_t word)
+{
+    static const unsigned sx[] = {8, 9, 7, 5};
+    static const unsigned sy[] = {10, 11, 12, 14};
+    static const unsigned se[] = {8, 9, 10, 5};
+    static const unsigned sf[] = {10, 11, 8, 5};
+    static const unsigned dg[] = {12, 14, 7, 5};
+    static const unsigned du[] = {8, 10, 7, 5};
+    unsigned op = word >> 8, d = word & 15, top = word >> 12;
+    int64_t x = dsp_read40(env, sx[(word >> 6) & 3]);
+    int64_t y = dsp_read40(env, sy[(word >> 4) & 3]);
+    int64_t exact, v;
+    bool overflow, carry, gt, ge;
+
+    if (top == 4 || top == 6 || top == 7) {
+        int32_t a = (int16_t)(env->dsp_regs[se[(word >> 10) & 3]] >> 16);
+        int32_t b = (int16_t)(env->dsp_regs[sf[(word >> 8) & 3]] >> 16);
+        int64_t product = 2 * (int64_t)a * b;
+        if (product == INT64_C(0x80000000) && (env->sr & (1u << SR_S))) {
+            product = INT32_MAX;
+        }
+        if (top == 4) {
+            dsp_write40(env, dg[(word >> 2) & 3], product);
+            return; /* standalone multiply does not modify flags */
+        }
+        if (top == 7) {
+            x = (int32_t)x;
+        }
+        exact = top == 6 ? x - y : x + y;
+        carry = top == 6 ? (uint32_t)x < (uint32_t)y :
+            (uint64_t)(uint32_t)x + (uint32_t)y > UINT32_MAX;
+        v = dsp_result(env, exact, &overflow);
+        gt = top == 6 ? x > y : v > 0;
+        ge = top == 6 ? x >= y : v >= 0;
+        dsp_write40(env, dg[(word >> 2) & 3], product);
+        dsp_write40(env, du[word & 3], v);
+        dsp_flags(env, carry, v, overflow, gt, ge, true);
+        return;
+    }
+    if (op == 0x88 || op == 0xa8 ||
+        (op >= 0xd9 && op <= 0xdb) ||
+        (op >= 0xf9 && op <= 0xfb)) {
+        bool abs = op == 0x88 || op == 0xa8;
+        unsigned base = op < 0xd9 ? op : op < 0xf9 ? 0xd9 : 0xf9;
+        unsigned cond = op - base;
+        if ((cond == 1 && !(env->dsp_dsr & 1)) ||
+            (cond == 2 && (env->dsp_dsr & 1))) {
+            return;
+        }
+        exact = (op == 0x88 || (op >= 0xd9 && op <= 0xdb)) ? x : y;
+        carry = abs && exact < 0 && (uint32_t)exact != 0;
+        if (abs && exact < 0) {
+            exact = -exact;
+        }
+        v = dsp_result(env, exact, &overflow);
+        dsp_write40(env, d, v);
+        if (!cond) {
+            dsp_flags(env, carry, v, overflow, v > 0, v >= 0, false);
+        }
+        return;
+    }
+    if (op >= 0xa5 && op <= 0xa7) {
+        unsigned cond = op - 0xa5;
+        if ((cond == 1 && !(env->dsp_dsr & 1)) ||
+            (cond == 2 && (env->dsp_dsr & 1))) {
+            return;
+        }
+        uint32_t bits = ((uint32_t)x ^ (uint32_t)y) & 0xffff0000u;
+        dsp_write40(env, d, bits); /* logical operations clear guard */
+        if (!cond) {
+            uint32_t dsr = env->dsp_dsr;
+            bool neg = bits >> 31, zero = bits == 0;
+            bool choices[8] = { 0, neg, zero, 0, 0, 0, 0, 0 };
+            dsr = (dsr & ~0xf1u) | choices[(dsr >> 1) & 7] |
+                  (neg << 5) | (zero << 6);
+            if (dsr & 0xf00) {
+                unsigned sel = (dsr >> 9) & 7;
+                if ((dsr & 0x100) && sel < 3) {
+                    env->sr_t = choices[sel];
+                }
+                dsr = (dsr & ~0xf000u) | (neg << 13) | (zero << 14);
+            }
+            env->dsp_dsr = dsr;
+        }
+        return;
+    }
+    /* PADD, PSUB (both operand orders), PCMP, conditional variants. */
+    unsigned base = op == 0x84 ? op :
+        op <= 0x87 ? 0x85 : op <= 0xa3 ? 0xa1 : 0xb1;
+    unsigned cond = op - base;
+    if ((cond == 1 && !(env->dsp_dsr & 1)) ||
+        (cond == 2 && (env->dsp_dsr & 1))) {
+        return;
+    }
+    if (base == 0x85) {
+        int64_t tmp = x;
+        x = y;
+        y = tmp;
+    }
+    exact = base == 0xb1 ? x + y : x - y;
+    carry = base == 0xb1 ?
+        (uint64_t)(uint32_t)x + (uint32_t)y > UINT32_MAX :
+        (uint32_t)x < (uint32_t)y;
+    v = dsp_result(env, exact, &overflow);
+    if (op != 0x84) {
+        dsp_write40(env, d, v);
+    }
+    if (!cond) {
+        dsp_flags(env, carry, v, overflow, exact > 0, exact >= 0, true);
+    }
+}
