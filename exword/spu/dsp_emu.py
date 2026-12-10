@@ -275,7 +275,9 @@ class DSP:
             self.d._w_cell(c, v, acc)
 
         def acc(self, k, hi, lo):
-            self.d.acc[k] = ((s24(hi) << 24) | (lo & MASK24)) & MASK72
+            self.d.file_set(7,k,hi)
+            self.d.file_set(6,4+k,lo)
+            self.d.file_set(7,4+k,MASK24 if hi & 0x800000 else 0)
 
         def mem(self, sp, a):
             return self.d.ior(a) if sp == 'IO' else self.d.mem(sp, a)
@@ -324,9 +326,10 @@ class DSP:
     def exec_ctrl(self, pc):
         """execute a control-row word; returns None, ('branch', target,
         shadow, delayed), ('loop', record) or ('halt', reason)."""
-        word = self.prog[pc]
+        word = isa.ctl_word(self.prog[pc])
         op = word >> 24
         b1 = (word >> 16) & 0xFF
+        if op == 0x3C: b1 = isa.ctl_canon(b1)
         lo = word & 0xFFFF
         if op == 0x38:
             b, r, dir_ = (b1 >> 4) & 7, (b1 >> 1) & 7, b1 & 1
@@ -358,17 +361,18 @@ class DSP:
                 self._w_cell(cell, v, True)  # sign); b7r0-3 = A.hi only (S27)
             else:
                 self.file_set(b, r, v)
-        elif op == 0x39:                    # P=1 IO / P=0 Y (memmodel)
+        elif op == 0x39:                    # S34: I/O or long Y:X
             r = isa.op39_reg(b1)
             if b1 & 0x80:
                 if b1 & 1:
-                    self.wmem('IO', lo, self.Rw(r))
+                    self.wmem('IO', lo, self._read_port(0,r))
                 else:
-                    self.Rw_set(r, self.ior(lo))
+                    self._w_cell(r,self.ior(lo),r<4)
             elif b1 & 1:
-                self.wmem('Y', lo, self.Rw(r))
+                hi, low = isa.read_long(self._Cells(self),r)
+                self.wmem('Y',lo,hi);self.wmem('X',lo,low)
             else:
-                self.Rw_set(r, self.mem('Y', lo))
+                self._Cells(self).acc(r,self.mem('Y',lo),self.mem('X',lo))
         elif op == 0x37:                    # OUTI: IO := sext(imm8)
             self.wmem('IO', lo, b1 | (0xFFFF00 if b1 & 0x80 else 0))
         elif 0x34 <= op <= 0x36:            # STI (S22 sti-sweep): sext(imm8)
@@ -378,8 +382,7 @@ class DSP:
             if op != 0x34:
                 self.wmem('Y', lo, v if op == 0x35 else
                           (0xFFFFFF if b1 & 0x80 else 0))
-        elif op == 0x3B or (op == 0x3C and b1 == 0xD8
-                            and isa.control_info(word)):
+        elif op == 0x3B or (op == 0x3C and isa.control_info(word)):
             ci = isa.control_info(word)
             if ci['kind'] == 'halt':            # 3CD8 x7 (S24 p5)
                 return ('halt', 'halt')
@@ -387,6 +390,10 @@ class DSP:
                 self.loops.clear()              # S27 p18g/p18h: TRAP clears
                 self.loop_issued.clear()        # the whole loop stack
                 self.bank[6][1] = pc & 0xFFFF
+                self.bank[6][3] = self.bank[6][2]
+                self.bank[6][2] &= ~(1 << isa.IE_BIT)
+            if ci['kind'] == 'swi':
+                self.bank[6][1] = (pc+1)&0xffff
                 self.bank[6][3] = self.bank[6][2]
                 self.bank[6][2] &= ~(1 << isa.IE_BIT)
             if ci['kind'] == 'rti':             # RTI restores b6r2 (S24 p6)
@@ -411,7 +418,7 @@ class DSP:
         elif op == 0x3C:
             if b1 == 0xD0:
                 self.SP = (self.SP + isa.s16(lo)) & 0xFFFF
-            elif 0xC8 <= b1 <= 0xCB:            # lea Pk,(S+imm16) (S20)
+            elif 0xC8 <= b1 <= 0xCF:            # lea Pk,(S+imm16) (S20)
                 isa.execute_ctl_lea(word, self._Cells(self))
             elif b1 == 0xD8:
                 sub, nn = (lo >> 8) & 0xF, lo & 0xFF   # ss[7:4] inert (S24)
@@ -419,10 +426,12 @@ class DSP:
                     bit = 1 << (nn & 15)
                     f = self.bank[6][2]
                     self.bank[6][2] = f | bit if sub == 5 else f & ~bit
-                else:
-                    self.unknowns['3cd8-sub%x' % sub] += 1
+                else: pass # S35 inert aliases
             elif b1 == 0x80:
                 return ('halt', 'idle')
+            elif 0x40 <= b1 < 0x80:
+                self.bank[6][1]=lo
+                return ('halt','idle')
             else:
                 self.unknowns['ctl:%02x' % b1] += 1
         elif op < 0x20:                          # unmapped = 1-cycle no-op

@@ -87,7 +87,7 @@ try:
     for i, addr in enumerate(regions):
         r = bytearray(4)
         memx.read(r,addr,4)
-        results.append(r == bytes((0x12,0x34,i,0x00)))
+        results.append(r == bytes((0x12,0x34,i,0)))
     screen('MEMX %d/6; USB OPEN' % sum(results))
     with gint.USB() as usb:
         screen('USB READY')

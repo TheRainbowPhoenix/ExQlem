@@ -2,27 +2,27 @@
 """SPU2 24-bit DSP instruction encoding — THE single source of truth.
 
 SYNC RULE (PLAN.md): update everything you touch wherever it
-lives.  ISA knowledge lives HERE and in docs/isa.md — silicon-probed or
+lives.  ISA knowledge lives HERE and in docs/spu/isa.md — silicon-probed or
 corrected encodings must update both in the same session (then rerun
 coverage + regenerate listings).  Everything
 below is silicon-verified on the CP-400 unless marked '?' (open) or
 '[fit]' (static-analysis only).  History and probe evidence live in
-docs/isa.md, probes/*/LOG.md and /work/archive; do not restate retractions
+docs/spu/isa.md and probes/*/LOG.md; do not restate retractions
 here — this module only carries the current state.
 
 Word = 32 bits, big-endian.  The layout is ROW-based: the opcode selects
-an incompatible field layout.  Machine-readable mirror of docs/isa.md:
+an incompatible field layout.  Machine-readable mirror of docs/spu/isa.md:
 
   GRP      bits[31:30]  00 control/immediate (20-3F); 00-1F = UNMAPPED:
                         a 1-cycle no-op for every bit 23:0 sampled (S28
-                        probes/lowmaj-sweep, silicon; no firmware words)
+                        probes/spu/s28_lowmaj-sweep, silicon; no firmware words)
                         01 40-7F block (OPMOVE: op-slot move field)
                         10 80-BF block (ACCI 8x / IMM 9x / ALU3 Ax / Bx)
                         11 MAC super-class C0-FF (F class = E alias)
   ALU3     A0-BF (not B5)  dst[23:21] src[20:18] op2[17:15] move[14:0]
   ACCI     80-8F        same fields, op2 = i3 immediate at the acc LO end
   IMM      90-9F        same fields, op2 = i3 immediate at the acc HI end
-                        (S16 probes/alu-sweep: all 63 majors x all 512 field
+                        (S16 probes/spu/s16_alu-sweep: all 63 majors x all 512 field
                         combos + planted-acc + blind runs, 58 064 cases
                         reproduced by execute_alu; R0-3 operands = full
                         56-bit accumulators; b6r2 = flag/mode register)
@@ -31,16 +31,18 @@ an incompatible field layout.  Machine-readable mirror of docs/isa.md:
                         the word's own move[14:0] commits — 40-5F dual,
                         60-67 xp, 68-6F stack, 70-77 register move, 78-7F
                         the 0x7000 block (7F4E = 7E9C = nop.m).  S19
-                        probes/store-sweep (60-6F) + S20 probes/op-sweep
+                        probes/spu/s19_store-sweep (60-6F) + S20 probes/spu/s20_op-sweep
                         (all 32 768 values of bits 29:15)
   MAC      C0-FF        NO 8-bit major; class[29:28], per-row sub-map
-                        [27:15] (mac_fields; docs/isa.md §4.1), move[14:0]
+                        [27:15] (mac_fields; docs/spu/isa.md §4.1), move[14:0]
   MOVE     B5           pure move carrier, bits 23:15 inert (S15
                         + S16 all 512 values)
   CTRL     20-3F        control/immediate/absolute/SP-relative/IO
                         (S17 branch-sweep: Jcc cc = b1[2:0] on b6r2, CC_NAMES;
                         CALL -> b6r0 = link; RTS/RTI via b6r0/b6r1; delay
-                        slots counted in cycles: word_cycles, control_info)
+                        slots counted in cycles: word_cycles, control_info);
+                        3D-3F = 3C aliases, bits 25:24 inert (S37
+                        probes/spu/s37_himaj-sweep, ctl_word)
 
 Register file (silicon S5 + S11): 64 cells = 8 banks x 8 regs, all banks
 proven distinct; accumulators overlay:
@@ -50,8 +52,8 @@ proven distinct; accumulators overlay:
   M0-3 (their offsets), b4r0-7 / b5r0-3 = the '+rN' mode registers of
   P0-7 / B0-3 (bit14 0 = reverse-carry, 1 = modulo bits 13:0; S19),
   b5r4-7 = S (stack pointer).  No Y register file: b1 bit7
-  of op38/op3A is the X/Y SPACE select; op39 = P=1 I/O space / P=0 Y space
-  with its own 2-bit register field (op39_reg).  The whole file + accs
+  of op38/op3A is the X/Y SPACE select; op39 = P=1 I/O space / P=0 LONG
+  L:addr (A0-A3), with its own 2-bit register field (op39_reg, S34).  The whole file + accs
   zero-ify at core start.
 
 Data spaces (silicon memmodel 2026-10-15, boot bank config): X = RAM
@@ -63,11 +65,11 @@ the SPU register page at 0xFF00-0xFFA5 (IOREG).
 Stack: ONE stack pointer S = b5r4-7 (shared 16-bit cell) = the SP of
 3CD0 / op3A and the move field's stack slots X[S-64+k] (S15 p_sp).  The
 old "SP2 = 0xFFDC" + "C5 store buffer" were S ~ 0 putting the slots in
-unmapped X (generic unmapped-X write forwarding, memory-and-io §1c).
+unmapped X (generic unmapped-X write forwarding, spu/memory-io.md §3).
 
 Move field = word[14:0] in every row (bit 15 never belongs to it):
 decode_move / execute_move / move_text below reproduce all 32768 values
-bit-exactly on silicon (S15 probes/mv-sweep).
+bit-exactly on silicon (S15 probes/spu/s15_mv-sweep).
 """
 import struct
 
@@ -84,9 +86,9 @@ FILLER = 0x95B47E9C       # 95 SHL3 with imm=0 (= mov r2, r2) = inert filler wor
 # (host FE2C0000 + 4*cell = the fourth 64k-word window after P/X/Y).
 # Names = ghidra/registers.txt.  The DSP sees the low 24 bits of each
 # register (SPUADR: bits 31:8).  Full 16-bit decode, undecoded cells read 0.
-# S25 (probes/hostio): FF02/FF06 = PBANKC2/XBANKC2 (not in registers.txt);
+# S25 (probes/spu/s25_hostio): FF02/FF06 = PBANKC2/XBANKC2 (not in registers.txt);
 # FF00-FF3F is the global page (host-mirrored at FE3FFC00), FF40+ the
-# per-DSP block — DSP1's own I/O page is host FE3FFC00 (memory-and-io §3).
+# per-DSP block — DSP1's own I/O page is host FE3FFC00 (spu/memory-io.md §4).
 IOREG = {
     0xFF00: 'PBANKC0', 0xFF01: 'PBANKC1', 0xFF02: 'PBANKC2',
     0xFF04: 'XBANKC0', 0xFF05: 'XBANKC1', 0xFF06: 'XBANKC2',
@@ -114,7 +116,7 @@ PRIME_BASE = 0x308        # bank2 primes
 ACC_LO_BASE = 0x310       # acc.lo seeds (4 cells)
 ACC_HI_BASE = 0x314       # acc.hi seeds (4 cells)
 
-# ALU-shaped rows 80-BF (minus B5) — silicon-final S16 (probes/alu-sweep:
+# ALU-shaped rows 80-BF (minus B5) — silicon-final S16 (probes/spu/s16_alu-sweep:
 # every dst/src/op2 combination of every major, 58 064 isolated cases with
 # random operands, random b6r2 and planted A.lo/A.ext, reproduced exactly
 # by execute_alu below).  Fields dst[23:21] src[20:18] op2[17:15]; in the
@@ -269,14 +271,14 @@ def cell_name(c):
 
 
 # ============================================================================
-# MOVE FIELD (word bits 14:0) — silicon-final, S15 (probes/mv-sweep)
+# MOVE FIELD (word bits 14:0) — silicon-final, S15 (probes/spu/s15_mv-sweep)
 # ============================================================================
 #
 # Exhaustive: all 32768 values swept on the CP-400 (B5 carrier, isolated
 # cases, address-tagged memory, cell-tagged registers) and reproduced
 # bit-exactly by execute_move() below; re-validated on 3973 values under a
 # second anti-coincidence state, and the field decodes identically under
-# the ALU / MOV8 / FETCH / MAC / SETCB / 7x / 6x carriers (docs/isa.md §6).
+# the ALU / MOV8 / FETCH / MAC / SETCB / 7x / 6x carriers (docs/spu/isa.md §6).
 # Word bit 15 is NOT part of the field (B5 with bit15 = 1 identical).
 #
 # Address registers (all 16-bit):
@@ -728,8 +730,8 @@ def opmove_field(word):
     """OPMOVE row 40-7F: the op is a second move field m = word[29:15]
     (major bit 30 = 1 is the row; bits 29:15 = m[14:0]): 40-5F dual,
     60-67 xp, 68-6F stack, 70-77 register move, 78-7F the 0x7000 block.
-    Silicon S19 probes/store-sweep (60-6F) + S20 probes/op-sweep (40-7F,
-    all 32 768 values) (docs/isa.md §5.4)."""
+    Silicon S19 probes/spu/s19_store-sweep (60-6F) + S20 probes/spu/s20_op-sweep (40-7F,
+    all 32 768 values) (docs/spu/isa.md §5.4)."""
     return (word >> 15) & 0x7FFF
 
 
@@ -792,7 +794,7 @@ def bank0_view(hi, lo, ext, b6r2):
 # execute_alu(word, st) uses the execute_move state interface (st.r(c) raw
 # cell, st.w(c, v, acc) cell write).  It reads the pre-word state and
 # performs its own writes; a carrier word's move field is separate
-# (execute_move; op/move collision policy: docs/isa.md §6.6).
+# (execute_move; op/move collision policy: docs/spu/isa.md §6.6).
 
 _M24 = 0xFFFFFF
 _M48 = (1 << 48) - 1
@@ -943,6 +945,7 @@ def execute_alu(word, st):
     elif maj == 0xBA:
         r = abs(xb)
     elif maj == 0xB9:
+        # Y = 0 -> 0 but Y = -1 -> 47 (probes/spu/s16_alu-sweep/p01_norm_m1_calc.py)
         n = 0 if xb == 0 else 47 - (xb if xb >= 0 else ~xb).bit_length()
         r = n << 24
     elif maj == 0xBC:
@@ -957,9 +960,9 @@ def execute_alu(word, st):
 
 
 # ============================================================================
-# MAC rows (C0-FF) — NO 8-bit major.  S18 probes/mac-sweep: every value of
+# MAC rows (C0-FF) — NO 8-bit major.  S18 probes/spu/s18_mac-sweep: every value of
 # word bits 29:15 swept on silicon (32 768 cases, random operands, planted
-# A0-3) and reproduced bit-exactly by execute_mac.  docs/isa.md §4.1/§5.5.
+# A0-3) and reproduced bit-exactly by execute_mac.  docs/spu/isa.md §4.1/§5.5.
 # ============================================================================
 #
 # Class = bits 29:28 (00 C, 01 D, 10 E, 11 F = E alias); bit 27 splits each
@@ -1056,7 +1059,7 @@ def mac_product(st, p):
 
 def execute_mac(word, st, base=None, parts=('prod', 'alu')):
     """apply a MAC-row word (C0-FF) to st (the execute_alu state
-    interface).  Silicon S18 (probes/mac-sweep, 32 768/32 768).
+    interface).  Silicon S18 (probes/spu/s18_mac-sweep, 32 768/32 768).
     base = the state whose accumulators an accumulating product term
     (A +-= P) adds onto (default st; execute_word passes the post-move
     state, S27).  parts selects the product terms ('prod') and/or the
@@ -1094,9 +1097,9 @@ def execute_mac(word, st, base=None, parts=('prod', 'alu')):
 
 # ---- one whole data word: op + move field (op/move collision policy) -------
 #
-# Silicon S27 (probes/isa-residue p27: every ALU major x 48 and every MAC
+# Silicon S27 (probes/spu/s27_isa-residue p27: every ALU major x 48 and every MAC
 # major x 24 random words whose move field writes a cell the op writes,
-# random state incl. A.lo/A.ext, 4 560 cases; docs/isa.md §6.6):
+# random state incl. A.lo/A.ext, 4 560 cases; docs/spu/isa.md §6.6):
 #   ALU rows 80-BF   a cell written by both = op | move (raw 24-bit OR, also
 #                    on A.lo and A.ext); b6r2 written by both (compares,
 #                    divs flags) = the move's value.  BC-BF with a false
@@ -1196,15 +1199,18 @@ def _or_merge(op_cells, mv_cells):
 
 # ---- MAC stage 2: products land in the NEXT word's cycle -------------------
 #
-# Silicon S27 (probes/isa-residue p_lat/p_lat2/p_mm/p_ctlf/p_cc + blind
-# p_seq x2, docs/isa.md §5.5a).  A MAC word's product terms ('prod',
+# Silicon S27 (probes/spu/s27_isa-residue p_lat/p_lat2/p_mm/p_ctlf/p_cc + blind
+# p_seq x2, docs/spu/isa.md §5.5a).  A MAC word's product terms ('prod',
 # 'prod2') are computed from pre-word operands but are added/written in the
 # next word's cycle through the accumulator port of the target's PAIR
 # ({A0,A1} or {A2,A3}); the word's ALU-path terms (acc-op, C8-CF pair op,
 # E-row ALU op) and its move run in its own cycle.  What the next word sees:
 #   - control-row word / B5 move: reads the pre-landing (stale) value; its
 #     register writes OR with the landing product (land_products(written=)).
-#   - OPMOVE (40-7F) / MAC product-only: the product lands first.
+#   - OPMOVE (40-7F): its m1 (word[14:0]) is a B5-type follower -- stale
+#     read, writes OR with the landing product; the product has landed
+#     before its op m2 (S41 probes/spu/s27_isa-residue/p51_m1_calc).  3 cycles, no stall.
+#   - MAC product-only: the product lands first.
 #   - ALU row, and a MAC's ALU-path terms: share the pair port.  A read
 #     through the shared port while the product accumulates goes to the
 #     pair index (t | r) for BOTH (the product's base and the reader); a
@@ -1215,7 +1221,7 @@ def _or_merge(op_cells, mv_cells):
 #     product's value.  Compares after a non-stealing product into their d
 #     field's pair write the compare difference to A_t.
 #   - flags written right after a stealing product (compares, divs, E-row
-#     compares; S33 probes/isa-residue/p_sf): C/N/Z/V = the flags of the
+#     compares; S33 probes/spu/s27_isa-residue/p60_sf_calc): C/N/Z/V = the flags of the
 #     product's own accumulate base +- P (base read through the shared
 #     port like the landing value): A += P add flags (C = carry out),
 #     A -= P compare flags of base - P (C = no borrow), A := -P those of
@@ -1518,15 +1524,17 @@ def execute_word(word, st, pend=None, hz=None):
     if pend and maj in ALU_MAJORS:
         _alu_follow(word, st, pend, hz)
         return newp
-    if pend and maj == 0xB5:
-        mv = _Overlay(st)
+    if pend and (maj == 0xB5 or 0x40 <= maj <= 0x7F):
+        mv = _Overlay(st)                          # stale read, OR on landing
         execute_move(word & 0x7FFF, mv)
         _commit(st, _or_merge(_land_cells(st, pend), mv.cells), mv.mems)
+        if maj != 0xB5:
+            execute_opmove(word, st)               # OPMOVE m2: post-landing
         return newp
     if pend and maj >= 0xC0:
         _mac_follow(word, st, pend, hz)
         return newp
-    if pend:                                       # OPMOVE: lands first
+    if pend:                                       # MAC product-only
         land_products(st, pend)
     mv = _Overlay(st)
     execute_move(word & 0x7FFF, mv)
@@ -1616,23 +1624,67 @@ def _bank_reg(b1):
 
 
 def op39_reg(b1):
-    """op39 register field (silicon memmodel p2/p8): only b1[2:1] counts
-    (b1[6:3] inert).  P = b1[7]: 1 -> I/O space, {R2,R3,R6,R7};
-    0 -> Y data space, {R0,R1,R2,R3}."""
+    """op39 register field (silicon op39-sweep S34, all 256 b1): only
+    b1[2:1] counts (b1[6:3] inert).  P = b1[7]: 1 -> I/O space, register
+    {R2,R3,R6,R7} (R2/R3 load = acc load, store = bank0 port); 0 -> LONG
+    L:addr, accumulator A0-A3 (A := Y:X, ext := sign / Y := A.hi,
+    X := A.lo with read_long's 48-bit clamp).  Returns the register or
+    accumulator number."""
     k = (b1 >> 1) & 3
     return (2, 3, 6, 7)[k] if b1 & 0x80 else k
 
 
 # 3B condition codes = b1[2:0] (b1[4:3] inert) — the BC-BF table on b6r2
-# (S17 probes/branch-sweep p1/p2, 2048 + 896 cases): see alu_cond.
+# (S17 probes/spu/s17_branch-sweep p1/p2, 2048 + 896 cases): see alu_cond.
 CC_NAMES = ('nv', 'al', 'eq', 'ne', 'lt', 'ge', 'le', 'gt')
 
 
 def word_cycles(w):
     """cycles a word takes (S17 branch-sweep p10: delay slots; S27
-    probes/isa-residue p33/p33c: measured execution time, majors 40-7F
-    2.000 cycles, every other class 1.000; clock ~29.0 MHz)."""
+    probes/spu/s27_isa-residue p33/p33c: measured execution time, majors 40-7F
+    2.000 cycles, every other class 1.000; S47 probes/spu/s47_mac-bench: every MAC
+    class C0-FF incl. D8 two products 1.000, operand-independent, no
+    stall behind a landing product; clock 29.4912 MHz = (PLL/2) /
+    (SPUCLKCR+1), S36 probes/spu/s36_clock)."""
     return 2 if 0x40 <= (w >> 24) <= 0x7F else 1
+
+
+def ctl_class(b1):
+    """major 3C subop byte -> class (S35 probes/spu/s35_ctl-sweep, every b1 on
+    silicon, docs/spu/isa.md §2.2d).  b1[5] is inert from C0 up (E0-FF = C0-DF)
+    and D0-D7 / D8-DF decode as D0 / D8:
+      00-3F 'swi'     software interrupt to vector arg[2:0] (b1[5:0], arg[15:3] inert)
+      40-7F 'idleto'  IDLE; the waking interrupt returns to arg (b6r1 := arg)
+      80-BF 'idle'    IDLE (b1[5:0] and arg inert)
+      C0-C7 'do'      DO rK, end        C8-CF 'lea'  P[b1&7] := S + imm16
+      D0-D7 'sp'      S += imm16        D8-DF 'ctl'  3CD8 control group"""
+    if b1 < 0x40:
+        return 'swi'
+    if b1 < 0x80:
+        return 'idleto'
+    if b1 < 0xC0:
+        return 'idle'
+    return ('do', 'lea', 'sp', 'ctl')[(b1 >> 3) & 3]
+
+
+def ctl_canon(b1):
+    """the canonical subop byte of a 3C word: E0-FF -> C0-DF, D1-D7 -> D0,
+    D9-DF -> D8, 81-BF -> 80; 00-7F unchanged (S35 p8 alias diff 436/436,
+    p1 dumps 864/864, p9 DO counts 64/64)."""
+    if b1 < 0x80:
+        return b1
+    if b1 < 0xC0:
+        return 0x80
+    b1 &= ~0x20
+    return b1 & ~7 if b1 >= 0xD0 else b1
+
+
+def ctl_word(x):
+    """majors 3D, 3E, 3F = aliases of 3C: word bits 25:24 are inert in the
+    3C row (S37 probes/spu/s37_himaj-sweep: control map, landing / SWI-entry and
+    register-dump differentials vs the 3C form, timing).  Returns the 3C form
+    of a 3C-3F word, any other word unchanged."""
+    return x & ~0x03000000 if 0x3D <= (x >> 24) & 0xFF <= 0x3F else x
 
 
 def control_info(x):
@@ -1645,11 +1697,21 @@ def control_info(x):
     the low 16 bits of the FOLLOWING word (via='next'), which is consumed as
     the operand, never executed; b6r1 := pc (the trap word itself), b6r3 :=
     b6r2, b6r2 bit 2 := 0, no delay (S24 p9; operand word S27
-    probes/isa-residue p40trap4, 35/35 — S24's 'vector 0x100' was its
+    probes/spu/s27_isa-residue p40trap4, 35/35 — S24's 'vector 0x100' was its
     following LDI #0x100).
     kind 'rti' restores b6r2 := b6r3 (S24 p1/p6).  kind 'halt' = 3CD8 x7:
-    the core stops at the word (S24 p5)."""
+    the core stops at the word (S24 p5).  kind 'swi' = 3C 00-3F (S35
+    probes/spu/s35_ctl-sweep p6/p7): one word, jumps to vector arg[2:0] with the
+    interrupt-entry sequence b6r1 := pc + 1 (NOT the word itself, unlike
+    TRAP), b6r3 := b6r2, b6r2 bit 2 := 0.  3C words go through ctl_canon,
+    3D-3F words through ctl_word (S37)."""
+    x = ctl_word(x)
     op, b1, lo = x >> 24, (x >> 16) & 0xFF, x & 0xFFFF
+    if op == 0x3C:
+        b1 = ctl_canon(b1)
+        if b1 < 0x40:                       # S35 p6/p7: SWI #arg[2:0]
+            return dict(kind='swi', target=lo & 7, cond=None, cycles=0,
+                        link=None)
     if op == 0x3B:
         if b1 & 0xC0 == 0xC0:
             return dict(kind='trap', via='next', cond=None, cycles=0,
@@ -1683,7 +1745,7 @@ def control_info(x):
 
 def call_link(ci, slot1):
     """b6r0 offset a call writes, given the word after it (S32
-    probes/jump-sweep p11, 10/10 silicon): the return address is the first
+    probes/spu/s24_jump-sweep p11, 10/10 silicon): the return address is the first
     word NOT run in the delay slots.  CALL.d (P) (2 delay cycles) links to
     pc + 3 after two 1-cycle slot words but to pc + 2 when slot 1 is a
     2-cycle (40-7F) word; CALL.d (1 cycle) always pc + 2.  control_info's
@@ -1695,7 +1757,9 @@ def call_link(ci, slot1):
 
 def trap_target(next_word):
     """TRAP (3B C0-FF) jumps to the low 16 bits of the word after it (S27
-    p40trap4); the 3B word's own target field is ignored."""
+    p40trap4); the 3B word's own target field is ignored.  'After it' = the
+    next FETCHED word: in the last delay slot of a taken transfer that is
+    the transfer target's first word (S51 jump-sweep p12b, 9/9)."""
     return next_word & 0xFFFF
 
 IE_BIT = 2              # b6r2 bit 2: cleared by TRAP, restored by RTI; a
@@ -1714,7 +1778,7 @@ def slot_cancels(branch_word, slot_word):
             and slot_word & 0xF == IE_BIT)
 
 
-# ---- hardware loops (S21 probes/loop-sweep, docs/isa.md §2.3) --------------
+# ---- hardware loops (S21 probes/spu/s21_loop-sweep, docs/spu/isa.md §2.3) --------------
 # REP #n (majors 20-2F, n = word[27:16]) and DO rK (3CC0+k, n = R[k] & 0xFFF,
 # r0-3 = the raw accumulator hi, sampled at the DO word): a 12-bit count,
 # 0 = 4096.  The loop word is followed by LOOP_DELAY cycles of words that
@@ -1753,10 +1817,11 @@ def loop_count(raw12):
 
 def loop_info(x):
     """dict(kind 'rep'|'do', count (rep) | reg (do), end) or None."""
+    x = ctl_word(x)
     op, b1, lo = x >> 24, (x >> 16) & 0xFF, x & 0xFFFF
     if 0x20 <= op <= 0x2F:
         return dict(kind='rep', count=loop_count(x >> 16), reg=None, end=lo)
-    if op == 0x3C and 0xC0 <= b1 <= 0xC7:
+    if op == 0x3C and ctl_class(b1) == 'do':       # C0-C7 / E0-E7 (S35 p9)
         return dict(kind='do', count=None, reg=b1 & 7, end=lo)
     return None
 
@@ -1776,7 +1841,7 @@ def loop_cycle(stack, issued, a, i, ncyc):
     entry saved this cycle stays the compare target, 'live', until the next
     load); issued = loop words not yet loaded.  Order: note body starts,
     loads due, saves due, the end compare.  Returns (refetch or None,
-    hazards).  S33 probes/loop-sweep p20-p24, docs/isa.md §2.3."""
+    hazards).  S33 probes/spu/s21_loop-sweep p20-p24, docs/spu/isa.md §2.3."""
     hz = []
 
     def tgt():
@@ -1871,8 +1936,10 @@ def ctrl_text(x):
         return 'JMP%s  $%04x' % (delayed, lo)
     if 0x20 <= op <= 0x2F:                 # S21 loop-sweep: count word[27:16]
         return 'REP  #%d, end=$%04x' % (loop_count((x >> 16) & 0xFFF), lo)
-    if op == 0x3C:
-        if b1 == 0xD8:
+    if 0x3C <= op <= 0x3F:                 # 3D-3F = 3C (S37 himaj-sweep)
+        c = ctl_canon(b1)                  # S35 ctl-sweep: every b1 decodes
+        alias = '' if c == b1 and op == 0x3C else '  ; =3C%02X' % c
+        if c == 0xD8:
             sub, arg = (lo >> 8) & 0xF, lo & 0xFF     # ss[7:4] inert (S24)
             return {0: 'JMP.d  (P%d)' % (arg & 7),
                     1: 'J%s.d  (P%d)' % (CC_NAMES[(arg >> 3) & 7], arg & 7),
@@ -1880,29 +1947,32 @@ def ctrl_text(x):
                     3: 'RTS.d', 4: 'RTI', 8: 'RTI.d',
                     5: 'BSET b6r2.%d' % (arg & 15),
                     6: 'BCLR b6r2.%d' % (arg & 15),
-                    7: 'HALT'}.get(sub, 'CTL%x #$%02x  ; no effect' % (sub, arg))
-        if b1 == 0xD0:
-            return 'SP+=#%d' % s16(lo)
-        if b1 == 0x80:                     # S25 hostio p19/p20 (lo = 0)
-            return 'IDLE' if lo == 0 else 'IDLE?  #$%04x' % lo
-        if 0xC0 <= b1 <= 0xC7:
-            return 'DO  r%d, end=$%04x' % (b1 & 7, lo)
-        if 0xC8 <= b1 <= 0xCB:             # S20 op-sweep p_ctl
-            return 'lea  P%d,(S%+d)' % (b1 - 0xC8, s16(lo))
-        return 'CTL%02x #$%04x ?' % (b1, lo)
+                    7: 'HALT'}.get(sub, 'CTL%x #$%02x  ; no effect' % (sub, arg)) + alias
+        if c == 0xD0:
+            return 'SP+=#%d' % s16(lo) + alias
+        if c == 0x80:                      # S25 hostio p19/p20, S35 p8 any arg
+            return 'IDLE' + alias
+        if c < 0x40:                       # S35 p6/p7
+            return 'SWI  #%d' % (lo & 7) + alias
+        if c < 0x80:                       # S35 p4: wake returns to arg
+            return 'IDLE  ->$%04x' % lo + alias
+        if c <= 0xC7:
+            return 'DO  r%d, end=$%04x' % (c & 7, lo) + alias
+        return 'lea  P%d,(S%+d)' % (c & 7, s16(lo)) + alias   # C8-CF (S20, S35)
     if 0x30 <= op <= 0x33:                 # LDI cell=word[25:20], imm20
         cell = (x >> 20) & 0x3F
         imm = x & 0xFFFFF
         txt = '#%d' % (imm - 0x100000) if imm & 0x80000 else '#$%04x' % imm
         return 'LDI  %s, %s' % (ldi_cell_name(cell), txt)
-    if op == 0x39:                         # P=1 IO / P=0 Y (memmodel)
-        rn = 'R%d' % op39_reg(b1)
+    if op == 0x39:                         # P=1 IO / P=0 L (S34 op39-sweep)
         if b1 & 0x80:
+            rn = 'R%d' % op39_reg(b1)
             name = IOREG.get(lo, 'IO:$%04x' % lo)
             return (('OUT  %s, %s' % (name, rn)) if b1 & 1
                     else ('IN   %s, %s' % (rn, name)))
-        return (('ST   Y:$%04x, %s' % (lo, rn)) if b1 & 1
-                else ('LD   %s, Y:$%04x' % (rn, lo)))
+        an = 'A%d' % op39_reg(b1)
+        return (('ST   L:$%04x, %s' % (lo, an)) if b1 & 1
+                else ('LD   %s, L:$%04x' % (an, lo)))
     if op == 0x38:
         half, rn = _bank_reg(b1)
         return (('ST   %s:$%04x, %s' % (half, lo, rn)) if b1 & 1
@@ -1956,6 +2026,7 @@ def decode(word):
 
 
 def _ctrl_flow(word):
+    word = ctl_word(word)                          # 3D-3F = 3C (S37)
     op = word >> 24
     b1 = (word >> 16) & 0xFF
     lo = word & 0xFFFF
@@ -1970,6 +2041,10 @@ def _ctrl_flow(word):
         return ('jmp', lo, delayed)
     if 0x20 <= op <= 0x2F:
         return ('rep', lo, False)
+    if op == 0x3C:
+        b1 = ctl_canon(b1)                         # S35 aliases
+        if b1 < 0x40:
+            return ('swi', lo & 7, False)          # SWI #arg[2:0]
     if op == 0x3C and b1 == 0xD8:
         sub = (lo >> 8) & 0xF                      # ss[7:4] inert (S24)
         if sub in (3, 4, 8):
@@ -1996,7 +2071,7 @@ def sti_value(b1):
 
 
 def sti(space, imm8, addr):
-    """STI (silicon S22 probes/sti-sweep, all 3 x 256 b1 values ★):
+    """STI (silicon S22 probes/spu/s22_sti-sweep, all 3 x 256 b1 values ★):
     space 'X' (34) X[a] := sext(imm8); 'Y' (35) Y[a] := sext(imm8);
     'L' (36) long store of the 48-bit sext(imm8): X[a] := sext(imm8),
     Y[a] := sign (0 / 0xFFFFFF).  addr = full 16 bits, each half follows its
@@ -2020,7 +2095,7 @@ def op38(b1, addr):
 
 def op39(b1, ioaddr):
     """op39: b1 = [7 P][6:3 inert][2:1 reg][0 dir].  P=1: IN/OUT the I/O
-    space (reg {R2,R3,R6,R7}); P=0: LD/ST Y data space (reg R0-R3)."""
+    space (reg {R2,R3,R6,R7}); P=0: long LD/ST L:addr of A0-A3 (S34)."""
     return u32((0x39 << 24) | (b1 << 16) | (ioaddr & 0xFFFF))
 
 
@@ -2046,7 +2121,7 @@ def ldai(k, imm20):
 
 def execute_op3a_imm(word, st):
     """op3A with word bit 23 = 1 (execute_move state interface).  Silicon
-    S23 probes/abs-sweep p3 (128 b1 x 3 random S/offsets; firmware ~750
+    S23 probes/spu/s23_abs-sweep p3 (128 b1 x 3 random S/offsets; firmware ~750
     words, previously misread as 'Y-side stack' accesses):
       bit 22 = 0: P[word[21:19]] := P[word[18:16]] + imm16, 16-bit wrap
       bit 22 = 1: A[word[21:20]] := sext(word[19:0]) — lo = the 24-bit
@@ -2062,17 +2137,18 @@ def execute_op3a_imm(word, st):
 
 
 def op3cc8(k, imm):
-    """3CC8+k: P[k] := S + imm16 (16-bit wrap), k = 0..3."""
-    assert 0 <= k < 4
+    """3CC8+k: P[k] := S + imm16 (16-bit wrap), k = 0..7 (4-7 S35 p1)."""
+    assert 0 <= k < 8
     return u32(0x3CC80000 | (k << 16) | (imm & 0xFFFF))
 
 
 def execute_ctl_lea(word, st):
-    """3CC8-3CCB (execute_move interface): P[b1-0xC8] := S + imm16,
-    16-bit wrap; nothing else changes.  Silicon S20 probes/op-sweep p_ctl
-    (docs/isa.md §2.2b)."""
-    k = ((word >> 16) & 0xFF) - 0xC8
-    assert 0 <= k < 4 and word >> 24 == 0x3C, hex(word)
+    """3CC8-3CCF / 3CE8-3CEF (execute_move interface): P[b1 & 7] := S +
+    imm16, 16-bit wrap; nothing else changes.  Silicon S20 probes/spu/s20_op-sweep
+    p_ctl (k 0-3), S35 probes/spu/s35_ctl-sweep p1 (CC-CF, E8-EF; 384/384)."""
+    k = (word >> 16) & 7
+    word = ctl_word(word)
+    assert word >> 24 == 0x3C and ctl_class((word >> 16) & 0xFF) == 'lea', hex(word)
     st.w(8 + k, (st.r(47) + (word & 0xFFFF)) & 0xFFFF, False)
 
 
@@ -2083,7 +2159,8 @@ def op3cd0(imm):
 
 
 def op3cd8(sub, arg=0):
-    """3C D8 control: 3 = RTS.d, 4 = RTI, 5/6 = SRCLR/SRSET, 2 = ireg-CALL."""
+    """3C D8 control: 1 = J<cc>.d (P), 2 = ireg-CALL, 3 = RTS.d, 4 = RTI,
+    5/6 = BSET/BCLR b6r2.(arg & 15), 7 = HALT (docs/spu/isa.md §2.2)."""
     return u32((0x3C << 24) | (0xD8 << 16) | ((sub << 8) | arg))
 
 
@@ -2133,7 +2210,7 @@ ACC_FULL = dict(sel_lo=(True,)*4, sel_hi=(True,)*4)
 def ldi(bank, reg, val):
     """LDI cell <- imm20: [31:26 001100][25:23 bank][22:20 reg][19:0 imm]
     (majors 0x30-0x33; silicon ldi-bank rounds 1-2, all 8 banks).  The
-    cell keeps its own width (see ldi_cell_width / docs/isa.md §3.1)."""
+    cell keeps its own width (see ldi_cell_width / docs/spu/isa.md §3.1)."""
     return u32((0x30 << 24) | ((bank & 7) << 23) | ((reg & 7) << 20)
                | (val & 0xFFFFF))
 
@@ -2185,14 +2262,16 @@ def mac(major, minor, pmove=NO_MOVE):
     return u32((major << 24) | (minor << 16) | (pmove & 0xFFFF))
 
 
-def srset(bits_):
-    """3C D8 06nn: set status-register bits nn (🟡)."""
-    return op3cd8(6, bits_)
+def srset(bit):
+    """3C D8 05nn: BSET b6r2.(nn & 15) — sets ONE bit, nn is its number,
+    not a mask (docs/spu/isa.md §2.2; firmware 0502 = interrupt enable)."""
+    return op3cd8(5, bit)
 
 
-def srclr(bits_):
-    """3C D8 05nn: clear status-register bits nn (🟡)."""
-    return op3cd8(5, bits_)
+def srclr(bit):
+    """3C D8 06nn: BCLR b6r2.(nn & 15) — clears ONE bit (firmware 0602 =
+    interrupt disable, 0604 = clear N before div24)."""
+    return op3cd8(6, bit)
 
 
 def JMP(t):
@@ -2234,7 +2313,10 @@ def seeds(*regs, base=SEED_BASE):
 
 
 def warmup():
-    """the 4-load preamble: first ~2 X loads after core release = garbage."""
+    """the conventional 4-load preamble.  Its first word (38000000) has
+    low16 = 0, and that is what matters: core release sets PC := PRAM[0]
+    & 0xFFFF (S44 probes/spu/s44_first-load, spu/isa.md §2.2f).  The S2 'first ~2 X
+    loads = garbage' rule is retracted: no load is wrong."""
     return [LD_X(0, 0x000 + k) for k in range(WARMUP_LOADS)]
 
 
@@ -2296,6 +2378,7 @@ def decode_status(word):
       PARTIAL  row/major known but a semantic corner is open (rendered '?')
       UNKNOWN  row or major with no decode at all
     """
+    word = ctl_word(word)            # S37 himaj-sweep: 3D-3F = 3C aliases
     op = word >> 24
     minor = (word >> 16) & 0xFF
     lo = word & 0xFFFF
@@ -2313,15 +2396,16 @@ def decode_status(word):
             return combine(FULL, FULL, 'LDI')
         if op in (0x38, 0x3A):                             # op38 / op3A
             return combine(FULL, FULL, 'mem access')
-        if op == 0x39:                                     # memmodel p2-p8
-            return combine(FULL, FULL, 'op39 IO / Y access')
+        if op == 0x39:                                     # S34 op39-sweep
+            return combine(FULL, FULL, 'op39 IO / L access')
         if op == 0x3B:                                     # S17 branch-sweep
             if (minor & 0xC0) == 0xC0:                     # S24 jump-sweep p9
                 return combine(FULL, FULL, 'TRAP')
             return combine(FULL, FULL, 'branch / CALL')
         if 0x20 <= op <= 0x2F:                             # S21 loop-sweep
             return combine(FULL, FULL, 'REP hardware loop')
-        if op == 0x3C:
+        if op == 0x3C:                                     # S35 ctl-sweep:
+            minor = ctl_canon(minor)                       # every b1 decodes
             if minor == 0xD0:
                 return combine(FULL, FULL, 'SP+=')
             if minor == 0xD8:
@@ -2331,12 +2415,13 @@ def decode_status(word):
                 return combine(FULL, FULL, '3CD8 sub%x' % sub)  # S17 + S24
             if 0xC0 <= minor <= 0xC7:                      # S21 loop-sweep
                 return combine(FULL, FULL, 'DO hardware loop')
-            if 0xC8 <= minor <= 0xCB:                      # S20 p_ctl
+            if 0xC8 <= minor <= 0xCF:                      # S20 p_ctl, S35 p1
                 return combine(FULL, FULL, 'lea P,(S+imm16)')
-            if minor == 0x80:     # S25 hostio p19/p20: wait for an enabled IRQ
-                return (combine(FULL, FULL, 'IDLE') if lo == 0
-                        else combine(PARTIAL, PARTIAL, 'IDLE arg'))
-            return combine(UNKNOWN, UNKNOWN, 'CTL%02x' % minor)
+            if minor == 0x80:     # S25 hostio p19/p20; S35 p8: any arg
+                return combine(FULL, FULL, 'IDLE')
+            if minor < 0x40:                               # S35 p6/p7
+                return combine(FULL, FULL, 'SWI #arg[2:0]')
+            return combine(FULL, FULL, 'IDLE -> arg')      # 40-7F, S35 p4
         if op == 0x37:                                     # memmodel p8
             return combine(FULL, FULL, 'OUTI (IO := sext imm8)')
         if 0x34 <= op <= 0x36:                             # S22 sti-sweep
