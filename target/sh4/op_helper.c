@@ -626,12 +626,16 @@ void helper_dsp_pop(CPUSH4State *env, uint32_t word)
     int64_t exact, v;
     bool overflow, carry, gt, ge;
 
-    if (top == 6 || top == 7) {
+    if (top == 4 || top == 6 || top == 7) {
         int32_t a = (int16_t)(env->dsp_regs[se[(word >> 10) & 3]] >> 16);
         int32_t b = (int16_t)(env->dsp_regs[sf[(word >> 8) & 3]] >> 16);
         int64_t product = 2 * (int64_t)a * b;
         if (product == INT64_C(0x80000000) && (env->sr & (1u << SR_S))) {
             product = INT32_MAX;
+        }
+        if (top == 4) {
+            dsp_write40(env, dg[(word >> 2) & 3], product);
+            return; /* standalone multiply does not modify flags */
         }
         if (top == 7) {
             x = (int32_t)x;
@@ -666,6 +670,31 @@ void helper_dsp_pop(CPUSH4State *env, uint32_t word)
         dsp_write40(env, d, v);
         if (!cond) {
             dsp_flags(env, carry, v, overflow, v > 0, v >= 0, false);
+        }
+        return;
+    }
+    if (op >= 0xa5 && op <= 0xa7) {
+        unsigned cond = op - 0xa5;
+        if ((cond == 1 && !(env->dsp_dsr & 1)) ||
+            (cond == 2 && (env->dsp_dsr & 1))) {
+            return;
+        }
+        uint32_t bits = ((uint32_t)x ^ (uint32_t)y) & 0xffff0000u;
+        dsp_write40(env, d, bits); /* logical operations clear guard */
+        if (!cond) {
+            uint32_t dsr = env->dsp_dsr;
+            bool neg = bits >> 31, zero = bits == 0;
+            bool choices[8] = { 0, neg, zero, 0, 0, 0, 0, 0 };
+            dsr = (dsr & ~0xf1u) | choices[(dsr >> 1) & 7] |
+                  (neg << 5) | (zero << 6);
+            if (dsr & 0xf00) {
+                unsigned sel = (dsr >> 9) & 7;
+                if ((dsr & 0x100) && sel < 3) {
+                    env->sr_t = choices[sel];
+                }
+                dsr = (dsr & ~0xf000u) | (neg << 13) | (zero << 14);
+            }
+            env->dsp_dsr = dsr;
         }
         return;
     }

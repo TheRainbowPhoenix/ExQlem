@@ -412,6 +412,7 @@ static inline void gen_store_fpr64(DisasContext *ctx, TCGv_i64 t, int reg)
  * Encoding and transfer semantics cross-checked against RuK sh4cc
  * ruk/jcore/dsp.py (CPU73050 tables). Unsupported P/XY and conventional
  * SETRC encodings remain illegal; never decode them as FPU instructions.
+ * The QOAPlay P subset and direct X-slot are handled below.
  */
 static bool dsp_valid_reg(unsigned d)
 {
@@ -492,6 +493,12 @@ static bool dsp_pop_supported(unsigned w)
     unsigned op = w >> 8, d = w & 15;
     bool dest = d == 5 || d == 7 || (d >= 8 && d <= 12) || d == 14;
 
+    if ((w >> 12) == 4 && !(w & 0x00f3)) {
+        return true; /* standalone PMULS */
+    }
+    if (op >= 0xa5 && op <= 0xa7) {
+        return dest; /* PXOR and conditional variants */
+    }
     if ((w >> 12) == 6 || (w >> 12) == 7) {
         return true;
     }
