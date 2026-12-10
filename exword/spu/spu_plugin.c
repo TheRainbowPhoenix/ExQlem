@@ -223,7 +223,8 @@ static void start_core(unsigned i)
     free(p);
     for (unsigned a = 0xff00; a <= 0xffa9; a++)
         if (is_mapped_io(a))
-            spu_set(d, SPU_IO, a, read_physical_word(host_io_address(i, a), 4) >> (a == 0xff0a ? 8 : 0));
+            spu_set(d, SPU_IO, a,
+                    read_physical_word(host_io_address(i, a), 4) >> (a == 0xff0a ? 8 : 0));
     spu_bus_latency(d, latency);
     if (vector_start)
         spu_start_pc(d, pc);

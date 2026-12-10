@@ -3,11 +3,12 @@
 SPUtr fixture: python hh3_smoke.py --fixture-root ROOT
 Pass ROOT to pack.py --root, then use --kind tr. No proprietary inputs included.
 """
-import argparse,json,os,socket,struct,subprocess,time
+import argparse,json,os,socket,struct,subprocess,time,sys
 from pathlib import Path
 WORDS=(0x342a0010,0x35ff0010,0x374dff55,0x3cd80700)
 EXPECTED=[0x2a00,0xffffff00,0x4d]
 from qmp import QMP
+from verify_spu_container import fixture, verify
 
 def checksum(b):
     a=c=0
@@ -47,9 +48,9 @@ class Serial:
         self.write(reg+4,0);time.sleep(.2);self.write(reg+4,1)
         return [self.read(base+0x40040),self.read(base+0x80040),self.read(reg+0x54)]
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--fixture-root',type=Path);p.add_argument('--kind',choices=['comm','tr']);p.add_argument('--qemu');p.add_argument('--kernel');p.add_argument('--plugin',type=Path,default=Path(__file__).resolve().parents[1] / 'spu_plugin.so');p.add_argument('--out',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--fixture-root',type=Path);p.add_argument('--kind',choices=['comm','tr']);p.add_argument('--qemu');p.add_argument('--kernel');p.add_argument('--plugin',type=Path,default=Path(__file__).resolve().parents[1] / 'spu_plugin.so');p.add_argument('--out',type=Path);p.add_argument('--mirror-tool',type=Path,help='Optional pythonextra-nativetest/tools/mirror_fls0.py for verifying writable SPUtr output');a=p.parse_args()
     if a.fixture_root:
-        f=a.fixture_root/'spu'/'smoke.container.bin';f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(b'SPU2CTNR'+struct.pack('>8I',1,1,0,16,*WORDS));print(f);return 0
+        print(fixture(a.fixture_root));return 0
     if not all((a.kind,a.qemu,a.kernel,a.out)):p.error('kind, qemu, kernel and out required')
     o=a.out.resolve();o.mkdir(parents=True,exist_ok=False);path=o/'qmp';report={'kind':a.kind,'expected':EXPECTED}
     with socket.socket() as reserve:reserve.bind(('127.0.0.1',0));port=reserve.getsockname()[1]
@@ -77,6 +78,11 @@ def main():
             else:
                 time.sleep(6);report['actual']=[q.word(a) for a in (0xfe240040,0xfe280040,0xfe2ffd54)];report['passed']=report['actual']==EXPECTED
                 report['scope']='DSP execution only; output file save not tested'
+                if a.mirror_tool:
+                    subprocess.run([sys.executable,str(a.mirror_tool.resolve()),'--qmp',str(path),'--root',str(o/'fls0'),'--report',str(o/'export.json')],check=True)
+                    report['saved_container']=verify(o/'fls0/spu/out/smoke.container.bin')
+                    report['passed']=report['passed'] and report['saved_container']['passed']
+                    report['scope']='DSP execution and actual writable fls0 export'
             q.shot(o/'after.ppm');report['registers']=q.hmp('info registers')
         except Exception as e:report.update(passed=False,error=repr(e))
         finally:

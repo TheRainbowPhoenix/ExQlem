@@ -39,7 +39,11 @@ select related integration cases. memset.hex is the assembled reference
 program, with its source and MIT license retained. The generic uploader is
 `tools/run_program.py`; it takes a JSON manifest of raw memory writes and
 readback, without any workload-specific DSP logic. Use the bare-metal OS
-repository's mirror_fls0.py for writable SPUtr exports.
+repository's mirror_fls0.py for writable SPUtr exports. To test the actual
+saved file, generate the input with `python tests/hh3_smoke.py --fixture-root
+/path/to/root`, pack SPUtr with that root and `--writable`, then run the HH3
+smoke test with `--kind tr --mirror-tool /path/to/pythonextra-nativetest/tools/mirror_fls0.py`.
+Without --mirror-tool the HH3 test checks execution only.
 
 ## Benchmarking
 

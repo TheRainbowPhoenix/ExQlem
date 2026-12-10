@@ -159,9 +159,9 @@ static void queue_move_load(Writes *w, unsigned c, uint32_t v, int acc)
 static int64_t read_accumulator(const Core *d, unsigned k)
 {
     if (k < 4)
-        return sign_extend(((uint64_t)(read_cell(d, 60 + k) & 255) << 48) | ((uint64_t)read_cell(d, 56 + k) << 24) |
-                      read_cell(d, 52 + k),
-                  56);
+        return sign_extend(((uint64_t)(read_cell(d, 60 + k) & 255) << 48) |
+                               ((uint64_t)read_cell(d, 56 + k) << 24) | read_cell(d, 52 + k),
+                           56);
     return sign_extend(read_cell(d, k), 24) * INT64_C(16777216);
 }
 static void queue_accumulator_result(Writes *w, unsigned k, __int128 val)
@@ -534,7 +534,9 @@ static void execute_moves(Core *d, const CompactMove *m, Writes *w)
             break;
         }
         case LEA:
-            queue_cell_write(w, t->reg, (read_cell(d, t->src) + t->imm + (t->sp >= 0 ? read_cell(d, t->sp) : 0)) & 65535);
+            queue_cell_write(
+                w, t->reg,
+                (read_cell(d, t->src) + t->imm + (t->sp >= 0 ? read_cell(d, t->sp) : 0)) & 65535);
             break;
         case CLR:
         case UPDATE:
@@ -585,7 +587,8 @@ static unsigned unsigned_compare_flags(int64_t x, int64_t y)
 static int execute_alu(Core *d, uint32_t w, Writes *o)
 {
     unsigned op = w >> 24, k = (w >> 21) & 7, s = (w >> 18) & 7, b = (w >> 15) & 7;
-    int64_t x = read_accumulator(d, s), y = read_accumulator(d, b), i = sign_extend(b, 3), h = i * INT64_C(16777216);
+    int64_t x = read_accumulator(d, s), y = read_accumulator(d, b), i = sign_extend(b, 3),
+            h = i * INT64_C(16777216);
     unsigned cnt = read_cell(d, b) & 63, f = read_cell(d, 50);
     __int128 r = 0;
     int wrap48 = 0;
@@ -602,7 +605,10 @@ static int execute_alu(Core *d, uint32_t w, Writes *o)
     case 0xa2:
     case 0xa3:
         y = op < 0x90 ? i : op < 0xa0 ? h : y;
-        queue_cell_write(o, 50, (f & ~0x7f8u) | ((op & 1 ? unsigned_compare_flags(x, y) : signed_compare_flags(x, y)) << 3));
+        queue_cell_write(
+            o, 50,
+            (f & ~0x7f8u) |
+                ((op & 1 ? unsigned_compare_flags(x, y) : signed_compare_flags(x, y)) << 3));
         return 0;
     case 0x84:
     case 0x85:
@@ -716,7 +722,8 @@ static int execute_alu(Core *d, uint32_t w, Writes *o)
         unsigned neg = t56 < 0,
                  cy = (f & 16) ? (unsigned)((u + dv) >> 57) : (unsigned)(u >= (uint64_t)dv);
         queue_cell_write(o, 50,
-            (f & ~0x7f8u) | ((cy | (neg << 1) | ((t56 == 0) << 2) | ((t != t56) << 3)) << 3));
+                         (f & ~0x7f8u) |
+                             ((cy | (neg << 1) | ((t56 == 0) << 2) | ((t != t56) << 3)) << 3));
         r = k < 4 ? t56 | !neg : t56;
         break;
     }
@@ -751,7 +758,10 @@ static int execute_alu(Core *d, uint32_t w, Writes *o)
                 queue_cell_write(o, k, read_cell(d, k));
             return 0;
         }
-        r = op == 0xbc ? read_accumulator(d, k) - y : op == 0xbd ? y : op == 0xbe ? read_accumulator(d, k) + y : -y;
+        r = op == 0xbc   ? read_accumulator(d, k) - y
+            : op == 0xbd ? y
+            : op == 0xbe ? read_accumulator(d, k) + y
+                         : -y;
         break;
     default:
         return -1;
@@ -772,7 +782,8 @@ static int64_t multiply_operands(const Core *d, unsigned i, unsigned j, unsigned
         return sign_extend(2 * (uint64_t)read_cell(d, i) * read_cell(d, j), 49);
     return 2 * sign_extend(read_cell(d, i), 24) * sign_extend(read_cell(d, j), 24);
 }
-static void append_product(Products *p, unsigned t, unsigned rst, unsigned sub, int64_t v, int steal)
+static void append_product(Products *p, unsigned t, unsigned rst, unsigned sub, int64_t v,
+                           int steal)
 {
     p->p[p->n++] = (Product){(int)t, (int)rst, steal, (int)sub, sub ? -v : v};
 }
@@ -784,7 +795,7 @@ static Products decode_products(const Core *d, uint32_t w)
         return p;
     if (cl == 0 && !b27) {
         append_product(&p, BIT(w, 21), BIT(w, 23), BIT(w, 22),
-                multiply_operands(d, 4 + BIT(w, 25), 4 + 2 * BIT(w, 26) + BIT(w, 24), 0), 1);
+                       multiply_operands(d, 4 + BIT(w, 25), 4 + 2 * BIT(w, 26) + BIT(w, 24), 0), 1);
     } else if (cl == 0) {
         unsigned i, j;
         if (BIT(w, 20)) {
@@ -794,20 +805,25 @@ static Products decode_products(const Core *d, uint32_t w)
             i = 6 + BIT(w, 19);
             j = 6 + BIT(w, 18);
         }
-        append_product(&p, 2 + BIT(w, 15), BIT(w, 17), BIT(w, 16), multiply_operands(d, i, j, 0), 0);
+        append_product(&p, 2 + BIT(w, 15), BIT(w, 17), BIT(w, 16), multiply_operands(d, i, j, 0),
+                       0);
     } else if (cl == 1 && !b27) {
         int64_t v;
         if (BIT(w, 25)) {
             unsigned b20 = BIT(w, 20), b21 = BIT(w, 21), y = 4 + 2 * b21 + BIT(w, 24),
                      x = 4 + BIT(w, 23) + 2 * (b20 & (1 - b21)),
                      z = 6 + BIT(w, 22) - 2 * (b20 & b21);
-            v = 2 * sign_extend(sign_extend(read_cell(d, x), 24) + (BIT(w, 19) ? -1 : 1) * sign_extend(read_cell(d, z), 24), 24) *
+            v = 2 *
+                sign_extend(sign_extend(read_cell(d, x), 24) +
+                                (BIT(w, 19) ? -1 : 1) * sign_extend(read_cell(d, z), 24),
+                            24) *
                 sign_extend(read_cell(d, y), 24);
         } else
-            v = multiply_operands(d, 4 + 2 * BIT(w, 22) + BIT(w, 21), 4 + 2 * BIT(w, 20) + BIT(w, 19),
-                    BIT(w, 24)   ? 1
-                    : BIT(w, 23) ? 2
-                                 : 0);
+            v = multiply_operands(d, 4 + 2 * BIT(w, 22) + BIT(w, 21),
+                                  4 + 2 * BIT(w, 20) + BIT(w, 19),
+                                  BIT(w, 24)   ? 1
+                                  : BIT(w, 23) ? 2
+                                               : 0);
         append_product(&p, (w >> 15) & 3, BIT(w, 18), BIT(w, 17), v, 1);
     } else if (cl == 1) {
         unsigned b23 = BIT(w, 23);
@@ -816,20 +832,22 @@ static Products decode_products(const Core *d, uint32_t w)
             /* Two signed 24x24 products from the same issue packet. */
             __m128i x = _mm_set_epi32(0, (int)sign_extend(read_cell(d, 6 + BIT(w, 16)), 24), 0,
                                       (int)sign_extend(read_cell(d, 4 + BIT(w, 22)), 24));
-            __m128i y = _mm_set_epi32(0, (int)sign_extend(read_cell(d, (b23 ? 4 : 6) + BIT(w, 15)), 24), 0,
-                                      (int)sign_extend(read_cell(d, 4 + 2 * b23 + BIT(w, 21)), 24));
+            __m128i y =
+                _mm_set_epi32(0, (int)sign_extend(read_cell(d, (b23 ? 4 : 6) + BIT(w, 15)), 24), 0,
+                              (int)sign_extend(read_cell(d, 4 + 2 * b23 + BIT(w, 21)), 24));
             __m128i v = _mm_slli_epi64(_mm_mul_epi32(x, y), 1);
-            append_product(&p, BIT(w, 24), BIT(w, 26), BIT(w, 25), (int64_t)_mm_cvtsi128_si64(v), 1);
-            append_product(&p, 2 + BIT(w, 18), BIT(w, 20), BIT(w, 19), (int64_t)_mm_extract_epi64(v, 1),
-                    0);
+            append_product(&p, BIT(w, 24), BIT(w, 26), BIT(w, 25), (int64_t)_mm_cvtsi128_si64(v),
+                           1);
+            append_product(&p, 2 + BIT(w, 18), BIT(w, 20), BIT(w, 19),
+                           (int64_t)_mm_extract_epi64(v, 1), 0);
         } else
 #else
         if (!BIT(w, 17))
             append_product(&p, BIT(w, 24), BIT(w, 26), BIT(w, 25),
-                    multiply_operands(d, 4 + BIT(w, 22), 4 + 2 * b23 + BIT(w, 21), 0), 1);
+                           multiply_operands(d, 4 + BIT(w, 22), 4 + 2 * b23 + BIT(w, 21), 0), 1);
 #endif
             append_product(&p, 2 + BIT(w, 18), BIT(w, 20), BIT(w, 19),
-                    multiply_operands(d, 6 + BIT(w, 16), (b23 ? 4 : 6) + BIT(w, 15), 0), 0);
+                           multiply_operands(d, 6 + BIT(w, 16), (b23 ? 4 : 6) + BIT(w, 15), 0), 0);
     }
     return p;
 }
@@ -1134,7 +1152,11 @@ static void execute_control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
                     schedule_branch(d, read_cell(d, 8 + (nn & 7)), 2, 1);
                 return;
             case 2:
-                queue_cell_write(o, 48, d->pc + (d->pc + 1 < NP && instruction_cycles(d->prog[d->pc + 1].word) == 2 ? 2 : 3));
+                queue_cell_write(
+                    o, 48,
+                    d->pc + (d->pc + 1 < NP && instruction_cycles(d->prog[d->pc + 1].word) == 2
+                                 ? 2
+                                 : 3));
                 schedule_branch(d, read_cell(d, 8 + (nn & 7)), 2, 1);
                 return;
             case 3:
@@ -1148,7 +1170,8 @@ static void execute_control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
             case 5:
             case 6:
                 queue_cell_write(o, 50,
-                    sub == 5 ? read_cell(d, 50) | (1u << (nn & 15)) : read_cell(d, 50) & ~(1u << (nn & 15)));
+                                 sub == 5 ? read_cell(d, 50) | (1u << (nn & 15))
+                                          : read_cell(d, 50) & ~(1u << (nn & 15)));
                 return;
             case 7:
                 d->stopped = 1;
@@ -1246,19 +1269,21 @@ static int execute_alu_with_pending_mac(Core *d, uint32_t w, Writes *o)
     if (op >= 0xbc) {
         int64_t x = read_accumulator(d, sj), y = read_accumulator(d, ob);
         queue_accumulator_result(&cells, k,
-               !test_condition(read_cell(d, 50), s) ? x
-               : op == 0xbc        ? x - y
-               : op == 0xbd        ? y
-               : op == 0xbe        ? x + y
-                                   : -y);
-    } else if (execute_alu(d, sj >= 0 && sj != sp ? (w & ~(7u << 18)) | ((unsigned)sj << 18) : w, &cells))
+                                 !test_condition(read_cell(d, 50), s) ? x
+                                 : op == 0xbc                         ? x - y
+                                 : op == 0xbd                         ? y
+                                 : op == 0xbe                         ? x + y
+                                                                      : -y);
+    } else if (execute_alu(d, sj >= 0 && sj != sp ? (w & ~(7u << 18)) | ((unsigned)sj << 18) : w,
+                           &cells))
         return -1;
     if (is_compare(op)) {
         for (unsigned j = 0; j < n; j++) {
             Product p = d->prod.p[j];
             int64_t v = val[j];
             if (p.steal)
-                queue_cell_write(&cells, 50, (read_cell(d, 50) & ~0x7f8u) | (steal_flags(d, p, tr[j]) << 3));
+                queue_cell_write(&cells, 50,
+                                 (read_cell(d, 50) & ~0x7f8u) | (steal_flags(d, p, tr[j]) << 3));
             else if (same_accumulator_pair(k, p.t) && steal >= 0)
                 v = val[steal];
             else if (same_accumulator_pair(k, p.t)) {
@@ -1277,7 +1302,8 @@ static int execute_alu_with_pending_mac(Core *d, uint32_t w, Writes *o)
         if (steal >= 0) {
             if (op == 0xb4)
                 queue_cell_write(&cells, 50,
-                    (read_cell(d, 50) & ~0x7f8u) | (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
+                                 (read_cell(d, 50) & ~0x7f8u) |
+                                     (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
             if (cells.mask & ~(UINT64_C(1) << 50)) {
                 cells.mask &= UINT64_C(1) << 50;
                 queue_accumulator_result(&cells, k, val[steal]);
@@ -1306,9 +1332,9 @@ static int term_alu(Core *d, Term t, const unsigned map[4], Writes *out)
      * worker owns the state and no outside observer reads during a grant. */
     if (map[0] == 0 && map[1] == 1 && map[2] == 2 && map[3] == 3)
         return execute_alu(d,
-                   ((unsigned)t.op << 24) | ((unsigned)t.t << 21) | ((unsigned)t.x << 18) |
-                       ((unsigned)t.y << 15),
-                   out);
+                           ((unsigned)t.op << 24) | ((unsigned)t.t << 21) | ((unsigned)t.x << 18) |
+                               ((unsigned)t.y << 15),
+                           out);
     uint32_t save[12];
     for (unsigned j = 0; j < 4; j++)
         for (unsigned k = 0; k < 3; k++)
@@ -1317,9 +1343,9 @@ static int term_alu(Core *d, Term t, const unsigned map[4], Writes *out)
         for (unsigned k = 0; k < 3; k++)
             d->c[52 + k * 4 + j] = save[k * 4 + map[j]];
     int rc = execute_alu(d,
-                 ((unsigned)t.op << 24) | ((unsigned)t.t << 21) | ((unsigned)t.x << 18) |
-                     ((unsigned)t.y << 15),
-                 out);
+                         ((unsigned)t.op << 24) | ((unsigned)t.t << 21) | ((unsigned)t.x << 18) |
+                             ((unsigned)t.y << 15),
+                         out);
     for (unsigned j = 0; j < 4; j++)
         for (unsigned k = 0; k < 3; k++)
             d->c[52 + k * 4 + j] = save[k * 4 + j];
@@ -1395,7 +1421,8 @@ static int execute_mac_with_pending_products(Core *d, uint32_t w, Writes *out)
             if (!(ov.mask & accumulator_write_mask(t.t))) {
                 if (steal >= 0)
                     queue_cell_write(&ov, 50,
-                        (read_cell(d, 50) & ~0x7f8u) | (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
+                                     (read_cell(d, 50) & ~0x7f8u) |
+                                         (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
                 merge_writes(out, &ov, 1);
                 continue;
             }
@@ -1552,8 +1579,8 @@ static Move decode_move_half(unsigned h, int y)
         }
         return make_move(IMM, regs[(h >> 3) & 3], 0, -1, -1, 99, sign_extend(h >> 1, 2), 1);
     }
-    return make_move(h >> 6 ? ST : LD, regs[(h >> 4) & 3], 0, y ? Y : X, (y ? 24 : 8) + ((h >> 2) & 3),
-              upd2[h & 3], 0, 1);
+    return make_move(h >> 6 ? ST : LD, regs[(h >> 4) & 3], 0, y ? Y : X,
+                     (y ? 24 : 8) + ((h >> 2) & 3), upd2[h & 3], 0, 1);
 }
 void spu_decode_move(unsigned m, Move out[2])
 {
@@ -1567,8 +1594,8 @@ void spu_decode_move(unsigned m, Move out[2])
     unsigned top = (m >> 12) & 3, k;
     Move v = empty_move();
     if (top == 0)
-        v = make_move(m & 64 ? ST : XP_LD, xp_regs[(m >> 7) & 31], 0, X, 8 + ((m >> 3) & 7), upd3[m & 7],
-               0, !(m & 0x800));
+        v = make_move(m & 64 ? ST : XP_LD, xp_regs[(m >> 7) & 31], 0, X, 8 + ((m >> 3) & 7),
+                      upd3[m & 7], 0, !(m & 0x800));
     else if (top == 1) {
         k = (m >> 7) & 31;
         k = k < 16 ? k : 48 + (k - 16);
@@ -1579,17 +1606,18 @@ void spu_decode_move(unsigned m, Move out[2])
     } else {
         unsigned sub = (m >> 9) & 7;
         if (sub == 0)
-            v = make_move(m & 64 ? LONG_ST : LONG_LD, (m >> 7) & 3, 0, -1, 8 + ((m >> 3) & 7), upd3[m & 7],
-                   0, 0);
+            v = make_move(m & 64 ? LONG_ST : LONG_LD, (m >> 7) & 3, 0, -1, 8 + ((m >> 3) & 7),
+                          upd3[m & 7], 0, 0);
         else if (sub == 1)
-            v = make_move(m & 32 ? ST : LD, yregs[(m >> 6) & 3], 0, m & 256 ? IO : Y, 24 + ((m >> 3) & 3),
-                   upd3[m & 7], 0, 1);
+            v = make_move(m & 32 ? ST : LD, yregs[(m >> 6) & 3], 0, m & 256 ? IO : Y,
+                          24 + ((m >> 3) & 3), upd3[m & 7], 0, 1);
         else if (sub == 2)
             v = make_move(LEA, 8 + ((m >> 6) & 7), 47, -1, -1, 99, (int)(m & 63) - 64, 0);
         else if (sub == 3)
             v = make_move(LEA, 8 + ((m >> 6) & 7), 8 + ((m >> 3) & 7), 16 + (m & 7), -1, 99, 0, 0);
         else if (sub == 4)
-            v = make_move(LEA, 8 + ((m >> 6) & 7), 8 + ((m >> 3) & 7), -1, -1, 99, sign_extend(m, 3), 0);
+            v = make_move(LEA, 8 + ((m >> 6) & 7), 8 + ((m >> 3) & 7), -1, -1, 99,
+                          sign_extend(m, 3), 0);
         else if (m < 0x7d00) {
             k = ((m >> 5) & 63) - 16;
             if (k >= 20)
@@ -1601,12 +1629,13 @@ void spu_decode_move(unsigned m, Move out[2])
         } else if (m < 0x7d80)
             v = make_move(LEA, 47, 47, -1, -1, 99, sign_extend(m, 7), 0);
         else if (m < 0x7e00)
-            v = make_move(LEA, 24 + ((m >> 5) & 3), 24 + ((m >> 3) & 3), -1, -1, 99, sign_extend(m, 3), 0);
+            v = make_move(LEA, 24 + ((m >> 5) & 3), 24 + ((m >> 3) & 3), -1, -1, 99,
+                          sign_extend(m, 3), 0);
         else {
             unsigned mm = m & 255;
             if (mm < 0x40)
-                v = make_move(LEA, 24 + ((mm >> 4) & 3), 24 + ((mm >> 2) & 3), 28 + (mm & 3), -1, 99, 0,
-                       0);
+                v = make_move(LEA, 24 + ((mm >> 4) & 3), 24 + ((mm >> 2) & 3), 28 + (mm & 3), -1,
+                              99, 0, 0);
             else if (mm < 0x80)
                 v = make_move(CLR, 0, 0, X, 8 + ((mm >> 3) & 7), upd3[mm & 7], 0, 0);
             else {
