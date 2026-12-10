@@ -547,6 +547,11 @@ jobs:
           python3 exword/tools/dsptest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine classpad
           python3 exword/tools/dsptest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine exword
 
+      - name: SCIF paced DMA regression
+        run: |
+          python3 exword/tools/scifdmatest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine classpad
+          python3 exword/tools/scifdmatest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine exword
+
       - name: Self-tests (exword)
         run: python3 exword/tools/selftest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb
 
@@ -583,6 +588,15 @@ jobs:
           python exword/tools/dsptest.py --qemu $qemu --machine classpad
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python exword/tools/dsptest.py --qemu $qemu --machine exword
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: SCIF paced DMA regression
+        shell: pwsh
+        run: |
+          $qemu = 'artifacts/exqlem/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe'
+          python exword/tools/scifdmatest.py --qemu $qemu --machine classpad
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python exword/tools/scifdmatest.py --qemu $qemu --machine exword
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Self-tests (exword)
