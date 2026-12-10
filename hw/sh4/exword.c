@@ -255,7 +255,7 @@ static void intc_update(ExwordMachine *m)
     bool any = false;
     int i;
 
-    for (i = 0; i < EXW_NR_INTR && !any; i++) {
+    for (i = 0; i < INTR_SH3_TMU0 && !any; i++) {
         if (!intr_masked(m, i) && intr_req(m, i) && intr_prio(m, i)) {
             any = true;
         }
@@ -292,7 +292,7 @@ static int exword_vector_cb(void *opaque, int imask, int *priority)
     bool sleepwake = (imask & 0x100) && (imask & 0xf) == 15;
 
     imask &= 0xf;
-    for (i = 0; i < EXW_NR_INTR; i++) {
+    for (i = 0; i < INTR_SH3_TMU0; i++) {
         int p, eff = imask, code = exw_intr_table[i].code;
         if (intr_masked(m, i) || !intr_req(m, i)) {
             continue;
