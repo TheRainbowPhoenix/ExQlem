@@ -60,6 +60,7 @@ void superh_cpu_do_interrupt(CPUState *cs)
     CPUSH4State *env = cpu_env(cs);
     int do_irq = cs->interrupt_request & CPU_INTERRUPT_HARD;
     int do_exp, irq_vector = cs->exception_index;
+    int irq_priority = 0;
     bool was_sleep;
 
     /* prioritize exceptions over interrupts */
@@ -90,7 +91,8 @@ void superh_cpu_do_interrupt(CPUState *cs)
             /* bit 8: the CPU was woken from SLEEP (see exword_vector_cb) */
             irq_vector = env->intc_vector_cb(env->intc_handle,
                                              ((env->sr >> 4) & 0xf) |
-                                             (was_sleep ? 0x100 : 0));
+                                             (was_sleep ? 0x100 : 0),
+                                             &irq_priority);
         } else {
             irq_vector = sh_intc_get_pending_vector(env->intc_handle,
                                                     (env->sr >> 4) & 0xf);
@@ -195,6 +197,11 @@ void superh_cpu_do_interrupt(CPUState *cs)
     }
 
     if (do_irq) {
+        /* INTMU updates the live mask, not SSR. gint callbacks clear BL/RB
+         * and rely on this to prevent reentry at the same/lower priority. */
+        if ((env->cpuopm & 8) && irq_priority > 0) {
+            env->sr = (env->sr & ~0xf0u) | ((irq_priority & 15) << 4);
+        }
         env->intevt = irq_vector;
         env->pc = env->vbr + 0x600;
         return;

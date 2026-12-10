@@ -101,6 +101,7 @@ struct ExwordMachine {
     MemoryRegion lat[16];
     MemoryRegion io_intc, io_ext, io_tmu, io_cmt, io_i2c, io_port, io_lcd;
     MemoryRegion io_adc, io_rtct, io_dma, io_key, io_rtc, io_ccn, io_ccn_alias, io_unimp, io_unimp2;
+    MemoryRegion io_cpuopm;
 
     /* INTC */
     uint16_t ipr[16];
@@ -254,7 +255,7 @@ static void intc_update(ExwordMachine *m)
     bool any = false;
     int i;
 
-    for (i = 0; i < EXW_NR_INTR && !any; i++) {
+    for (i = 0; i < INTR_SH3_TMU0 && !any; i++) {
         if (!intr_masked(m, i) && intr_req(m, i) && intr_prio(m, i)) {
             any = true;
         }
@@ -282,7 +283,7 @@ static void intr_ack(ExwordMachine *m, int i)
     intc_update(m);
 }
 
-static int exword_vector_cb(void *opaque, int imask)
+static int exword_vector_cb(void *opaque, int imask, int *priority)
 {
     ExwordMachine *m = opaque;
     int best = -1, bestp = 0, i;
@@ -291,7 +292,7 @@ static int exword_vector_cb(void *opaque, int imask)
     bool sleepwake = (imask & 0x100) && (imask & 0xf) == 15;
 
     imask &= 0xf;
-    for (i = 0; i < EXW_NR_INTR; i++) {
+    for (i = 0; i < INTR_SH3_TMU0; i++) {
         int p, eff = imask, code = exw_intr_table[i].code;
         if (intr_masked(m, i) || !intr_req(m, i)) {
             continue;
@@ -313,6 +314,7 @@ static int exword_vector_cb(void *opaque, int imask)
                   intr_prio(m, INTR_PRI), m->env->in_sleep);
         (void)pri;
     }
+    *priority = bestp;
     return best < 0 ? -1 : exw_intr_table[best].code;
 }
 
@@ -508,8 +510,10 @@ static void tmu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     if (off == 4) {
         tmu_start(&m->tmu[0], v & 1);
         tmu_start(&m->tmu[1], v & 2);
-        if (!m->tmu[2].running) {
-            tmu_start(&m->tmu[2], true);   /* clemu: timer 2 always runs */
+        if (m->have_kernel) {
+            tmu_start(&m->tmu[2], v & 4);
+        } else if (!m->tmu[2].running) {
+            tmu_start(&m->tmu[2], true);   /* stock OS compatibility */
         }
         return;
     }
@@ -534,8 +538,9 @@ static void tmu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         }
         c->tpsc = v & 7;
         c->unie = v & 0x20;
-        if (c->unie) {
-            /* clemu hack: auto-start and unmask kernel tick channels */
+        if (c->unie && !m->have_kernel) {
+            /* Stock OS compatibility only. Bare-metal drivers explicitly
+             * configure priorities, callbacks and TSTR before starting. */
             const ExwIntr *t = &exw_intr_table[c->intr];
             m->imr[t->imr_reg] &= ~(1 << t->imr_shift);
             if (!c->running) {
@@ -543,6 +548,13 @@ static void tmu_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
                 c->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             }
             intc_update(m);
+        }
+        /* The interrupt is level-sensitive to UNIE && UNF, not latched
+         * forever when UNIE is cleared with UNF still set. */
+        if (c->unie && c->unf) {
+            intr_raise(m, c->intr);
+        } else {
+            intr_ack(m, c->intr);
         }
         break;
     }
@@ -2324,6 +2336,8 @@ static void rtct_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         c->unie = v & 1;
         if (c->unie && c->unf) {
             intr_raise(m, c->intr);
+        } else {
+            intr_ack(m, c->intr);
         }
         break;
     }
@@ -2686,6 +2700,27 @@ static void ccn_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         m->ccn[off + i] = v >> (8 * (size - 1 - i));
     }
 }
+
+/* SH7305 CPU operation mode. Bit 3 (INTMU) is consumed by the CPU
+ * interrupt entry path. Other bits are retained for driver save/restore. */
+static uint64_t cpuopm_read(void *opaque, hwaddr off, unsigned size)
+{
+    ExwordMachine *m = opaque;
+    return m->env->cpuopm;
+}
+
+static void cpuopm_write(void *opaque, hwaddr off, uint64_t value,
+                         unsigned size)
+{
+    ExwordMachine *m = opaque;
+    m->env->cpuopm = value;
+}
+
+static const MemoryRegionOps cpuopm_ops = {
+    .read = cpuopm_read, .write = cpuopm_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 4, .valid.max_access_size = 4,
+};
 
 static const MemoryRegionOps ccn_ops = {
     .read = ccn_read, .write = ccn_write,
@@ -3787,6 +3822,7 @@ static void exword_init(MachineState *machine)
     memory_region_init_alias(&m->io_ccn_alias, NULL, "exword.ccn-alias",
                              &m->io_ccn, 0, 0x100);
     memory_region_add_subregion(sys, 0xff000000, &m->io_ccn_alias);
+    add_io(m, &m->io_cpuopm, &cpuopm_ops, "exword.cpuopm", 0xff2f0000, 4, 5);
 
     for (i = 0; i < 3; i++) {
         TmuCh *c = &m->tmu[i];
@@ -3798,7 +3834,7 @@ static void exword_init(MachineState *machine)
         c->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tmu_cb, c);
     }
     m->tmu[0].tcnt = m->tmu[1].tcnt = 0xffffffff;
-    m->tmu[2].running = true;
+    m->tmu[2].running = !m->have_kernel;
     m->tmu[2].last_ns = 0;
     tmu_resched(&m->tmu[2]);
     m->cmt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cmt_cb, m);

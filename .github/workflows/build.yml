@@ -2,9 +2,9 @@ name: Build ExQlem
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/ci-sh-toolchain-windows-smoke]
   pull_request:
-    branches: [main]
+    branches: [main, fix/ci-sh-toolchain-windows-smoke]
   workflow_dispatch:
 
 permissions:
@@ -84,28 +84,6 @@ jobs:
           path: .ccache
           key: exqlem-ccache-linux-x86_64-qemu-10.1.0-${{ github.sha }}
 
-      - name: "Verify machines (one binary, exword and classpad)"
-        run: |
-          ./build/qemu-system-sh4eb --version
-          ./build/qemu-system-sh4eb -machine help | grep -w exword
-          ./build/qemu-system-sh4eb -machine help | grep -w classpad
-
-      - name: Install SH4 cross compiler and test tools
-        run: |
-          sudo apt-get install -y gcc-sh4-linux-gnu binutils-sh4-linux-gnu \
-            dosfstools mtools
-
-      - name: Build bare-metal self-tests
-        run: sh exword/test/build.sh
-
-      - name: Self-tests (exword)
-        run: python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb
-
-      - name: Self-tests (classpad)
-        run: |
-          python3 exword/tools/selftest.py --qemu build/qemu-system-sh4eb --machine classpad
-          python3 exword/tools/cptest.py --qemu build/qemu-system-sh4eb
-
       - name: Package ExQlem
         run: |
           DESTDIR="$PWD/staging" ninja -C build install
@@ -117,6 +95,34 @@ jobs:
         with:
           name: ExQlem-linux-x86_64
           path: ExQlem-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Collect Ubuntu runtime libraries for Debian debugging
+        run: |
+          set -e
+          mkdir -p runtime-compat/lib runtime-compat/licenses
+          for soname in libjpeg.so.8 libslirp.so.0; do
+            source=$(ldconfig -p | awk -v lib="$soname" '$1 == lib && /x86-64/ {print $NF; exit}')
+            test -n "$source"
+            cp -L "$source" "runtime-compat/lib/$soname"
+          done
+          for pkg in libjpeg-turbo8 libslirp0; do
+            cp -L "/usr/share/doc/$pkg/copyright" "runtime-compat/licenses/$pkg.txt"
+          done
+          tar -czf ExQlem-linux-runtime-compat.tar.gz -C runtime-compat .
+
+      - name: Upload Linux runtime compatibility libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-linux-runtime-compat
+          path: ExQlem-linux-runtime-compat.tar.gz
+          if-no-files-found: error
+
+      - name: "Verify machines (one binary, exword and classpad)"
+        run: |
+          ./build/qemu-system-sh4eb --version
+          ./build/qemu-system-sh4eb -machine help | grep -w exword
+          ./build/qemu-system-sh4eb -machine help | grep -w classpad
 
       - name: Upload Linux diagnostics
         if: failure()
@@ -159,7 +165,8 @@ jobs:
             mingw-w64-x86_64-glib2
             mingw-w64-x86_64-pixman
             mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-sdl2-compat
+            mingw-w64-x86_64-sdl3
             mingw-w64-x86_64-meson
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-pkgconf
@@ -233,6 +240,16 @@ jobs:
           queue = list(bindir.glob('*.exe')) + list(bindir.glob('*.dll'))
           assert (bindir / 'qemu-system-sh4eb.exe').is_file(), 'Missing emulator'
           assert (bindir / 'qemu-system-sh4ebw.exe').is_file(), 'Missing GUI emulator'
+          # sdl2-compat loads SDL3.dll via LoadLibrary, not a PE import.
+          # Seed the recursive dependency scan with this runtime dependency.
+          for name in ('SDL2.dll', 'SDL3.dll'):
+              source = available.get(name.lower())
+              if source is None:
+                  raise RuntimeError(f'Missing required SDL runtime: {name}')
+              destination = bindir / source.name
+              shutil.copy2(source, destination)
+              queue.append(destination)
+              print(f'Bundled SDL runtime: {source.name}')
           seen = {p.name.lower() for p in queue}
           while queue:
               binary = queue.pop()
@@ -275,21 +292,6 @@ jobs:
           pacman -Q > dist/ExQlem-windows-x86_64/BUILD-PACKAGES.txt
           git rev-parse HEAD > dist/ExQlem-windows-x86_64/SOURCE_COMMIT
 
-      - name: Verify packaged emulator without MSYS2 on PATH
-        shell: pwsh
-        run: |
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          $qemu = (Resolve-Path 'dist/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe').Path
-          & $qemu --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $machines = & $qemu -machine help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($machines -match '^exword\s')) { throw 'EX-word machine not registered' }
-          if (-not ($machines -match '^classpad\s')) { throw 'ClassPad machine not registered' }
-          $displays = & $qemu -display help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($displays -match '^\s*sdl\s*$')) { throw 'SDL display not registered' }
-
       - name: Archive Windows distribution
         shell: pwsh
         run: |
@@ -306,6 +308,124 @@ jobs:
             dist/SHA256SUMS-windows
           if-no-files-found: error
 
+      - name: Install debugger for Windows startup diagnostics
+        shell: msys2 {0}
+        continue-on-error: true
+        run: |
+          set -e
+          pacman -S --needed --noconfirm mingw-w64-x86_64-gdb
+          echo "EXQLEM_GDB=$(cygpath -w /mingw64/bin/gdb.exe)" >> "$GITHUB_ENV"
+
+      - name: Verify packaged emulator without MSYS2 on PATH
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -Command ". '{0}'"
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $qemu = (Resolve-Path 'dist/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe').Path
+          $logDir = Join-Path $PWD 'build/windows-smoke'
+          New-Item -ItemType Directory -Force $logDir | Out-Null
+
+          # Prevent Windows loader/crash dialogs from blocking a CI process.
+          # Child processes inherit the parent's error mode.
+          Add-Type -TypeDefinition @'
+          using System.Runtime.InteropServices;
+          public static class WindowsErrorMode {
+              [DllImport("kernel32.dll")]
+              public static extern uint SetErrorMode(uint mode);
+          }
+          '@
+          [void][WindowsErrorMode]::SetErrorMode(0x8003)
+
+          function Invoke-QemuCheck {
+            param([string]$Name, [string[]]$Arguments)
+            $stdout = Join-Path $logDir "$Name.stdout.txt"
+            $stderr = Join-Path $logDir "$Name.stderr.txt"
+            Write-Host "Running $qemu $($Arguments -join ' ')"
+            # Do not inherit the runner's console or interactive stdin.
+            $info = [System.Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = $qemu
+            $info.WorkingDirectory = Split-Path $qemu
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.RedirectStandardInput = $true
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+            $process = [System.Diagnostics.Process]::new()
+            $process.StartInfo = $info
+            try {
+              if (-not $process.Start()) { throw "Unable to start QEMU $Name" }
+              $process.StandardInput.Close()
+              # Drain both pipes concurrently so output cannot block the child.
+              $outTask = $process.StandardOutput.ReadToEndAsync()
+              $errTask = $process.StandardError.ReadToEndAsync()
+              $finished = $process.WaitForExit(30000)
+              if (-not $finished) {
+                # Capture a native backtrace while the hung process is still alive.
+                # This is best-effort; neither GDB nor its output may block CI.
+                if ($env:EXQLEM_GDB -and (Test-Path $env:EXQLEM_GDB)) {
+                  $debugger = $null
+                  try {
+                    $debugInfo = [System.Diagnostics.ProcessStartInfo]::new()
+                    $debugInfo.FileName = $env:EXQLEM_GDB
+                    $debugInfo.UseShellExecute = $false
+                    $debugInfo.CreateNoWindow = $true
+                    $debugInfo.RedirectStandardInput = $true
+                    $debugInfo.RedirectStandardOutput = $true
+                    $debugInfo.RedirectStandardError = $true
+                    foreach ($arg in @('--batch', '--nx', '-iex', 'set auto-load off', '-ex', 'set debuginfod enabled off', '-ex', 'set pagination off', '-p', "$($process.Id)", '-ex', 'info threads', '-ex', 'thread apply all bt', '-ex', 'detach')) {
+                      $debugInfo.ArgumentList.Add($arg)
+                    }
+                    $debugger = [System.Diagnostics.Process]::Start($debugInfo)
+                    $debugger.StandardInput.Close()
+                    $debugOut = $debugger.StandardOutput.ReadToEndAsync()
+                    $debugErr = $debugger.StandardError.ReadToEndAsync()
+                    if (-not $debugger.WaitForExit(15000)) {
+                      $debugger.Kill($true)
+                      [void]$debugger.WaitForExit(5000)
+                    }
+                    [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($debugOut, $debugErr), 2000)
+                    if ($debugOut.IsCompletedSuccessfully) { [IO.File]::WriteAllText((Join-Path $logDir "$Name.gdb.txt"), $debugOut.Result) }
+                    if ($debugErr.IsCompletedSuccessfully) { [IO.File]::WriteAllText((Join-Path $logDir "$Name.gdb.stderr.txt"), $debugErr.Result) }
+                  } catch {
+                    Write-Warning "Unable to capture GDB backtrace: $_"
+                  } finally {
+                    if ($null -ne $debugger) {
+                      if (-not $debugger.HasExited) { $debugger.Kill($true) }
+                      $debugger.Dispose()
+                    }
+                  }
+                }
+                try { $process.Kill($true) } catch { if (-not $process.HasExited) { throw } }
+                if (-not $process.WaitForExit(5000)) { throw "Unable to terminate QEMU $Name" }
+              }
+              $drained = [System.Threading.Tasks.Task]::WaitAll(
+                [System.Threading.Tasks.Task[]]@($outTask, $errTask), 5000)
+              if ($outTask.IsCompletedSuccessfully) { [IO.File]::WriteAllText($stdout, $outTask.Result) }
+              if ($errTask.IsCompletedSuccessfully) { [IO.File]::WriteAllText($stderr, $errTask.Result) }
+              if (Test-Path $stdout) { Get-Content $stdout | ForEach-Object { Write-Host $_ } }
+              if (Test-Path $stderr) { Get-Content $stderr | ForEach-Object { Write-Host $_ } }
+              if (-not $finished) { throw "QEMU $Name timed out after 30 seconds with stdin closed" }
+              if (-not $drained) { throw "QEMU $Name output pipes did not close" }
+              if ($process.ExitCode -ne 0) {
+                throw "QEMU $Name failed with exit code $($process.ExitCode) (0x$($process.ExitCode.ToString('X8')))"
+              }
+              Write-Host "QEMU $Name exited successfully"
+              return @(Get-Content $stdout)
+            } finally {
+              $process.Dispose()
+            }
+          }
+
+          $version = Invoke-QemuCheck -Name version -Arguments @('--version')
+          if (-not ($version -match 'QEMU emulator version')) { throw 'QEMU version output missing' }
+          $machines = Invoke-QemuCheck -Name machines -Arguments @('-machine', 'help')
+          if (-not ($machines -match '^exword\s')) { throw 'EX-word machine not registered' }
+          if (-not ($machines -match '^classpad\s')) { throw 'ClassPad machine not registered' }
+          $displays = Invoke-QemuCheck -Name displays -Arguments @('-display', 'help')
+          if (-not ($displays -match '^\s*sdl\s*$')) { throw 'SDL display not registered' }
+
       - name: Upload Windows diagnostics
         if: failure()
         uses: actions/upload-artifact@v7
@@ -315,4 +435,276 @@ jobs:
             build/config.log
             build/config-host.mak
             build/meson-logs/meson-log.txt
+            build/windows-smoke/
           if-no-files-found: ignore
+
+  prepare-sh-tests:
+    name: Cache bare-metal SH test ELFs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SH_IMAGE: ghcr.io/therainbowphoenix/gint-docker@sha256:9f358bfc47ee95cfd8ee973aabdd641d995ca4bdd1324c92dc1bd87c78d8661e
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore compiled SH tests
+        id: sh-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/sh-selftests
+          key: exqlem-sh-elf-v1-${{ hashFiles('exword/test/**/*.c', 'exword/test/**/*.h', 'exword/test/**/*.S', 'exword/test/**/*.ld', 'exword/test/build.sh') }}-9f358bfc47ee95cfd8ee973aabdd641d995ca4bdd1324c92dc1bd87c78d8661e
+
+      - name: Compile SH tests only on cache miss
+        if: steps.sh-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          docker pull "$SH_IMAGE"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD/exword/test,target=/workspace" \
+            --workdir /workspace \
+            --env SH_CC=sh-elf-gcc \
+            --entrypoint /bin/sh "$SH_IMAGE" \
+            -ec 'sh-elf-gcc --version; sh build.sh; sh-elf-readelf -h serial.elf'
+          mkdir -p .cache/sh-selftests
+          for t in serial ubc btu usb sd nor fat norfl nand cp; do
+            cp "exword/test/$t.elf" .cache/sh-selftests/
+          done
+
+      - name: Verify all cached ELFs are big-endian SH executables
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          for name in 'serial ubc btu usb sd nor fat norfl nand cp'.split():
+              p = Path('.cache/sh-selftests') / (name + '.elf')
+              d = p.read_bytes()
+              assert d[:6] == b'\x7fELF\x01\x02', p
+              assert struct.unpack_from('>HH', d, 16) == (2, 42), p
+              print(p, len(d), 'bytes')
+          PY
+
+      - name: Save compiled SH tests
+        if: steps.sh-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/sh-selftests
+          key: ${{ steps.sh-cache.outputs.cache-primary-key }}
+
+      - name: Upload shared SH test ELFs
+        uses: actions/upload-artifact@v7
+        with:
+          name: ExQlem-SH-baremetal-tests
+          path: .cache/sh-selftests/*.elf
+          if-no-files-found: error
+          include-hidden-files: true
+
+  baremetal-linux:
+    name: Linux bare-metal hardware tests
+    needs: [build-linux, prepare-sh-tests]
+    if: ${{ !cancelled() && needs.prepare-sh-tests.result == 'success' && needs.build-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-SH-baremetal-tests
+          path: exword/test
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-linux-x86_64
+          path: artifacts/exqlem
+      - name: Install runtime and filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libslirp0 libjpeg-turbo8 libgtk-3-0t64 libepoxy0 libpixman-1-0 dosfstools mtools
+          tar -xzf artifacts/exqlem/ExQlem-linux-x86_64.tar.gz -C artifacts/exqlem
+
+      - name: Check hardware test serial completion parser
+        run: |
+          python3 -m py_compile exword/tools/cptest.py exword/tools/selftest.py exword/tools/pythonextra_test.py
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'exword/tools')
+          from cptest import DONE, passed
+          line = b'CP DONE pass=0x00000008 fail=0x00000000\r\n'
+          assert all(not DONE.search(line[:i]) for i in range(len(line)))
+          assert DONE.search(line)
+          assert passed(line.decode())
+          assert not passed('CP DONE')
+          assert not passed(line.decode().replace('fail=0x00000000', 'fail=0x00000001'))
+          assert not passed('FAIL example\n' + line.decode())
+          print('Complete serial record regression passed')
+          PY
+
+      - name: Self-tests (exword)
+        run: python3 exword/tools/selftest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb
+
+      - name: Self-tests (classpad)
+        run: |
+          python3 exword/tools/selftest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine classpad
+          python3 exword/tools/cptest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb
+
+  baremetal-windows:
+    name: Windows bare-metal hardware tests
+    needs: [build-windows, prepare-sh-tests]
+    if: ${{ !cancelled() && needs.prepare-sh-tests.result == 'success' && needs.build-windows.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-SH-baremetal-tests
+          path: exword/test
+      - uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-windows-x86_64
+          path: artifacts/exqlem
+      - name: Unpack native Windows emulator
+        shell: pwsh
+        run: Expand-Archive artifacts/exqlem/ExQlem-windows-x86_64.zip -DestinationPath artifacts/exqlem
+      - name: Self-tests (exword)
+        shell: pwsh
+        run: |
+          $qemu = 'artifacts/exqlem/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe'
+          python exword/tools/selftest.py --qemu $qemu serial ubc btu usb sd nor norfl nand
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Self-tests (classpad)
+        shell: pwsh
+        run: |
+          $qemu = 'artifacts/exqlem/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe'
+          python exword/tools/selftest.py --qemu $qemu --machine classpad serial ubc btu sd norfl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python exword/tools/cptest.py --qemu $qemu
+
+  pythonextra-native:
+    name: PythonExtra native ClassPad integration
+    needs: build-linux
+    # The Linux distribution is uploaded before hardware tests. Still try
+    # integration when a later self-test fails.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libslirp0 libjpeg-turbo8 libgtk-3-0t64 libepoxy0 libpixman-1-0 gcc-sh4-linux-gnu binutils-sh4-linux-gnu make
+
+      - name: Download this run's Linux emulator
+        uses: actions/download-artifact@v4
+        with:
+          name: ExQlem-linux-x86_64
+          path: artifacts/exqlem
+
+      - name: Unpack emulator
+        run: |
+          tar -xzf artifacts/exqlem/ExQlem-linux-x86_64.tar.gz -C artifacts/exqlem
+          artifacts/exqlem/bin/qemu-system-sh4eb --version
+
+      - name: Checkout pinned bare-metal PythonExtra harness
+        uses: actions/checkout@v7
+        with:
+          repository: TheRainbowPhoenix/pythonextra-nativetest
+          ref: 21a76c9760095c2fc45cecc0750aba6a7644cf92 # ClassPad USB FAT-sized synthetic filesystem
+          path: artifacts/native
+          persist-credentials: false
+
+      - name: Build pinned synthetic firmware and download real HH3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          make -C artifacts/native all
+          gh run download 48412298667 -R TheRainbowPhoenix/PythonExtra -n PythonExtra.hh3 -D artifacts/pythonextra
+          test -s artifacts/native/build/firmware.elf
+          test -s artifacts/pythonextra/PythonExtra.hh3
+
+      - name: Verify ClassPad synthetic filesystem capacity
+        run: |
+          PYTHONPATH=artifacts/native/tools python3 - <<'PY'
+          import struct
+          import tempfile
+          from pathlib import Path
+          import pack
+
+          capacity = 25_300_992
+          assert pack.FS == 0x82000000
+          assert pack.FS_LIMIT == 0x83821000
+          assert pack.FS_LIMIT - pack.FS == capacity
+          assert pack.APP_LIMIT == 0x8c200000
+          with tempfile.TemporaryDirectory() as tmp:
+              fixture = Path(tmp) / "large.bin"
+              with fixture.open("wb") as stream:
+                  stream.truncate(capacity - 12 - 140)
+              image = pack.filesystem(tmp)
+              assert len(image) == capacity
+              assert struct.unpack_from(">III", image) == (0x50454653, 1, capacity)
+              del image
+              with fixture.open("ab") as stream:
+                  stream.write(b"x")
+              try:
+                  pack.filesystem(tmp)
+              except ValueError as exc:
+                  assert "25,300,992" in str(exc), exc
+              else:
+                  raise AssertionError("oversized filesystem accepted")
+          PY
+
+      - name: Check real HH3 file enumeration on ClassPad
+        id: pe-list
+        run: |
+          set -e
+          mkdir -p build/pythonextra
+          python3 artifacts/native/tools/pack.py \
+            --firmware artifacts/native/build/firmware.elf \
+            --hh3 artifacts/pythonextra/PythonExtra.hh3 \
+            --root artifacts/native/fixtures/root \
+            --out build/pythonextra/list.elf
+          python3 artifacts/native/tools/run.py \
+            --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
+            --kernel build/pythonextra/list.elf \
+            --out build/pythonextra/list --timeout 40
+
+      - name: Execute a Python fixture and verify guest-rendered pixels
+        id: pe-execute
+        if: ${{ !cancelled() && (steps.pe-list.outcome == 'success' || steps.pe-list.outcome == 'failure') }}
+        run: |
+          set -e
+          mkdir -p build/pythonextra
+          # Force hello.py's packed data above the old 512 KiB limit,
+          # near the end of the new NOR-backed filesystem.
+          mkdir -p build/pythonextra/large-root
+          cp artifacts/native/fixtures/execute/hello.py build/pythonextra/large-root/
+          truncate -s 24M build/pythonextra/large-root/00-padding.bin
+          python3 artifacts/native/tools/pack.py \
+            --firmware artifacts/native/build/firmware.elf \
+            --hh3 artifacts/pythonextra/PythonExtra.hh3 \
+            --root build/pythonextra/large-root \
+            --out build/pythonextra/execute.elf
+          python3 artifacts/native/tools/execute.py \
+            --qemu artifacts/exqlem/bin/qemu-system-sh4eb \
+            --kernel build/pythonextra/execute.elf \
+            --out build/pythonextra/execute
+
+      - name: Upload PythonExtra integration evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: PythonExtra-ClassPad-native-evidence
+          path: build/pythonextra/
+          if-no-files-found: warn

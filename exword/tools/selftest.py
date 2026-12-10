@@ -3,7 +3,8 @@
 
     tools/selftest.py [--qemu path/to/qemu-system-sh4eb] [serial] [ubc] [btu]
 """
-import argparse, os, socket, subprocess, sys, time
+import argparse, os, re, socket, subprocess, sys, tempfile, time
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST = os.path.join(HERE, '..', 'test')
@@ -38,10 +39,13 @@ def run(qemu, name, machine_opts='', send=None, timeout=60, machine='exword'):
             for ch in send:
                 sock.sendall(bytes([ch])); time.sleep(0.05)
             sent = True
-        if b'DONE' in out:
-            time.sleep(0.2)
-            try: out += sock.recv(4096)
-            except OSError: pass
+        # A TCP recv may split the DONE line at any byte. Keep receiving
+        # until the full result (including counters) and newline arrive.
+        if name == 'serial':
+            complete = b'SCIF DONE\r\n' in out or b'SCIF DONE\n' in out
+        else:
+            complete = re.search(rb'(?m)^[^\r\n]+ DONE pass=0x[0-9a-f]{8} fail=0x[0-9a-f]{8}\r?\n', out)
+        if complete:
             break
     p.kill(); p.wait()
     return out.decode(errors='replace').replace('\r', '')
@@ -53,10 +57,13 @@ def main():
                     help='machine to test; classpad runs the machine-independent subset')
     ap.add_argument('tests', nargs='*')
     a = ap.parse_args()
+    if os.path.isfile(a.qemu): a.qemu = os.path.abspath(a.qemu)
     if not a.tests:
         a.tests = (['serial', 'ubc', 'btu', 'sd', 'fat', 'norfl'] if a.machine == 'classpad' else
                    ['serial', 'ubc', 'btu', 'usb', 'sd', 'nor', 'fat', 'norfl', 'nand'])
     bad = 0
+    temp = tempfile.TemporaryDirectory(prefix='exqlem-selftest-')
+    root = Path(temp.name)
     for t in a.tests:
         if t == 'usb':
             r = subprocess.run([sys.executable, os.path.join(HERE, 'usbtest.py'), a.qemu],
@@ -65,18 +72,18 @@ def main():
             continue
         opts = ',btu=on' if t == 'btu' else ''
         if t == 'nor':
-            img = '/tmp/exword-nortest.img'
+            img = (root / 'exword-nortest.img').as_posix()
             with open(img, 'wb') as f:
                 f.write(b'\xff' * 0x1000 + b'\x12\x34' + b'\xff' * (32 * 1024 * 1024 - 0x1002))
             opts = f',nor={img},nor-size=32'
         if t == 'norfl':
-            img = '/tmp/exword-norfl.img'
+            img = (root / 'exword-norfl.img').as_posix()
             with open(img, 'wb') as f:
                 f.write(b'\xff' * (64 * 1024 * 1024))
             opts = f',nor={img},nor-size=64'
         if t == 'nand':
             import struct
-            img = '/tmp/exword-nand.img'
+            img = (root / 'exword-nand.img').as_posix()
             buf = bytearray(b'\xff' * (64 * 64 * 2112))
             main = struct.pack('>128I', *[(0x05060708 if i == 0 else 0xa5a5a5a5 - 5 if i == 127 else 0x01010101 * i % 2**32) for i in range(128)])
             spare = struct.pack('>4I', 0xdeadbe05, 0x11111111, 0x22222222, 0x0badf00d)
@@ -84,7 +91,7 @@ def main():
             open(img, 'wb').write(buf)
             opts = f',nand={img},nand-class=5,nand-spb=256'
         if t == 'sd':
-            img = '/tmp/exword-sdtest.img'
+            img = (root / 'exword-sdtest.img').as_posix()
             with open(img, 'wb') as f:
                 for lba in range(16384):
                     blk = bytearray([lba & 0xff] * 256 + [(lba & 0xff) ^ 0xff] * 256)
@@ -95,14 +102,14 @@ def main():
             import shutil, random
             if not (shutil.which('mkfs.fat') and shutil.which('mcopy')):
                 print('===== fat\nskipped (needs dosfstools + mtools)'); continue
-            img = '/tmp/exword-fat.img'
+            img = (root / 'exword-fat.img').as_posix()
             rnd = random.Random(7)
             payload = bytes(rnd.randrange(256) for _ in range(150000))
             for n, d in (('UPDADN3.BIN', payload), ('T.TXT', b'hello\n')):
-                open('/tmp/' + n, 'wb').write(d)
-            subprocess.run(['dd', 'if=/dev/zero', 'of=' + img, 'bs=1M', 'count=32', 'status=none'], check=True)
+                (root / n).write_bytes(d)
+            with open(img, 'wb') as f: f.truncate(32 * 1024 * 1024)
             subprocess.run(['mkfs.fat', '-F', '16', '-n', 'EXWORD', img], check=True, capture_output=True)
-            subprocess.run(['mcopy', '-i', img, '/tmp/UPDADN3.BIN', '/tmp/T.TXT', '::'], check=True)
+            subprocess.run(['mcopy', '-i', img, str(root / 'UPDADN3.BIN'), str(root / 'T.TXT'), '::'], check=True)
             opts = f',sd={img},sd-ro=on'
             h = 0
             for b in payload: h = (((h << 5) | (h >> 27)) & 0xffffffff) ^ b
@@ -130,6 +137,7 @@ def main():
             ok = d[20*512] == 7 and d[30*512] == 0xa0 and d[31*512] == 0xa0 ^ (512 & 0xff)
             print('image written back' if ok else 'image NOT updated')
         print(f'-> {"OK" if ok else "FAILED"}'); bad += not ok
+    temp.cleanup()
     sys.exit(1 if bad else 0)
 
 main()

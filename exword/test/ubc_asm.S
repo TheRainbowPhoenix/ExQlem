@@ -1,8 +1,10 @@
+#include "asm-symbol.h"
+
     .text
-    .global dbh, vtab, vh, hits, spc, seen, side
-    .global t_pre, t_pre_l1, t_post, t_post_l, t_slot, t_slot_br, t_slot_tgt, t_mask
+    .global EXW_CSYM(dbh), EXW_CSYM(vtab), EXW_CSYM(vh), EXW_CSYM(hits), EXW_CSYM(spc), EXW_CSYM(seen), EXW_CSYM(side)
+    .global EXW_CSYM(t_pre), EXW_CSYM(t_pre_l1), EXW_CSYM(t_post), EXW_CSYM(t_post_l), EXW_CSYM(t_slot), EXW_CSYM(t_slot_br), EXW_CSYM(t_slot_tgt), EXW_CSYM(t_mask)
     .balign 4
-dbh:
+EXW_CSYM(dbh):
     mov.l   .L_hits, r0
     mov.l   @r0, r1
     add     #1, r1
@@ -22,49 +24,49 @@ dbh:
     rte
     nop
     .balign 4
-.L_hits: .long hits
-.L_spc:  .long spc
-.L_side: .long side
-.L_seen: .long seen
+.L_hits: .long EXW_CSYM(hits)
+.L_spc:  .long EXW_CSYM(spc)
+.L_side: .long EXW_CSYM(side)
+.L_seen: .long EXW_CSYM(seen)
 .L_cbr0: .long 0xff200000
 .L_cbr1: .long 0xff200020
-.L_dbh:  .long dbh
+.L_dbh:  .long EXW_CSYM(dbh)
 
     .balign 4
-t_pre:
+EXW_CSYM(t_pre):
     nop
-t_pre_l1:
+EXW_CSYM(t_pre_l1):
     nop
     rts
     nop
 
     .balign 4
-t_post:
+EXW_CSYM(t_post):
     mov.l   .L_side2, r1
     mov     #0, r3
     mov.l   r3, @r1
     mov     #1, r2
-t_post_l:
+EXW_CSYM(t_post_l):
     mov.l   r2, @r1
     nop
     rts
     nop
     .balign 4
-.L_side2: .long side
+.L_side2: .long EXW_CSYM(side)
 
     .balign 4
-t_slot:
-t_slot_br:
-    bra     t_slot_tgt
+EXW_CSYM(t_slot):
+EXW_CSYM(t_slot_br):
+    bra     EXW_CSYM(t_slot_tgt)
     nop
     nop
-t_slot_tgt:
+EXW_CSYM(t_slot_tgt):
     nop
     rts
     nop
 
     .balign 16
-t_mask:
+EXW_CSYM(t_mask):
     nop
     nop
     nop
@@ -75,18 +77,18 @@ t_mask:
     nop
 
     .balign 0x200
-vtab:
+EXW_CSYM(vtab):
     .space 0x100
-vh:
+EXW_CSYM(vh):
     mov.l   .L_dbh2, r0
     jmp     @r0
     nop
     .balign 4
-.L_dbh2: .long dbh
+.L_dbh2: .long EXW_CSYM(dbh)
 
     .data
     .balign 4
-hits: .long 0
-spc:  .long 0
-seen: .long 0
-side: .long 0
+EXW_CSYM(hits): .long 0
+EXW_CSYM(spc):  .long 0
+EXW_CSYM(seen): .long 0
+EXW_CSYM(side): .long 0
