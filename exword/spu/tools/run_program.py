@@ -7,7 +7,7 @@ Addresses/values may be integers or hex strings. Relative paths refer to manifes
 import argparse,json,os,socket,subprocess,time,hashlib
 from pathlib import Path
 from usbcomm import USBComm,spu_boot
-from hh3_smoke import QMP
+from qmp import QMP
 
 def num(x):return int(x,0) if isinstance(x,str) else x
 
@@ -22,7 +22,7 @@ def main():
   files={'hello.py':(b/'hello.py').read_bytes()}
   for i,u in enumerate(m.get('uploads',[])):files[f'zz{i}.bin']=(a.manifest.parent/u['file']).read_bytes()
   kernel=str(o/'staged.elf');repack_files(a.kernel,files,kernel)
- cmd=[a.qemu,'-M','classpad,vram=0x0c000000,usbbridge=usb0','-kernel',kernel,'-display','none','-monitor','none','-serial',f'file:{serial}','-qmp',f'unix:{qpath},server=on,wait=off','-chardev',f'socket,id=usb0,host=127.0.0.1,port={port},server=on,wait=off,nodelay=on','-no-reboot','-plugin',str(b/'spu_plugin.so')]
+ cmd=[a.qemu,'-M','classpad,vram=0x0c000000,usbbridge=usb0','-kernel',kernel,'-display','none','-monitor','none','-serial',f'file:{serial}','-qmp',f'unix:{qpath},server=on,wait=off','-chardev',f'socket,id=usb0,host=127.0.0.1,port={port},server=on,wait=off,nodelay=on','-no-reboot','-plugin',str(b.parent/'spu_plugin.so')]
  if a.preload:
   assert not a.staged
   for u in m.get('uploads',[]):cmd+=['-device',f"loader,file={(a.manifest.parent/u['file']).resolve()},addr={num(u['address']):#x},force-raw=on"]

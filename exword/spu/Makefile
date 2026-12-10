@@ -1,22 +1,45 @@
-# Default portable build. Optional: OPTFLAGS="-O3 -march=native -flto".
-# SIMD experiment: OPTFLAGS="-O3 -msse4.1 -DSPU_EXPERIMENT_SSE41" (x86-64 SSE4.1 only).
+# Standalone DSP core and optional QEMU TCG plugin.
+CC ?= cc
 OPTFLAGS ?= -O3
-QEMU_INCLUDE ?= ../../include
-PYTHON_CONFIG ?= python3-config
-GLIB_CFLAGS := $(shell pkg-config --cflags glib-2.0 2>/dev/null || echo -Icompat)
-GLIB_LIBS := $(shell pkg-config --libs glib-2.0 2>/dev/null || echo -l:libglib-2.0.so.0)
-.PHONY: all clean
-all: spu_plugin.so native_core.so spu-run
-native_core.so: native_core.c native_core.h
-	$(CC) $(OPTFLAGS) -std=c11 -Wall -Wextra -Werror -fPIC -shared $< -o $@
-spu_plugin.so: spu_plugin.c native_core.c native_core.h
-	$(CC) -shared -fPIC $(OPTFLAGS) -std=c11 -Wall -Wextra -Werror -I$(QEMU_INCLUDE) $(GLIB_CFLAGS) spu_plugin.c native_core.c -o $@ -pthread $(GLIB_LIBS)
-reference_plugin.so: spu_plugin_reference.c
-	$(CC) -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I$(QEMU_INCLUDE) $(GLIB_CFLAGS) $(shell $(PYTHON_CONFIG) --includes) $< -o $@ $(shell $(PYTHON_CONFIG) --embed --ldflags) $(GLIB_LIBS)
-clean:
-	rm -f spu_plugin.so native_core.so reference_plugin.so spu-run bench-core
-spu-run: spu_run.c native_core.c native_core.h
-	$(CC) $(OPTFLAGS) -std=c11 -Wall -Wextra -Wno-misleading-indentation spu_run.c native_core.c -o $@
+CFLAGS += -std=c11 -Wall -Wextra -Werror
+QEMU_INCLUDE ?= ../../include/qemu
+GLIB_CFLAGS = $(shell pkg-config --cflags glib-2.0)
+GLIB_LIBS = $(shell pkg-config --libs glib-2.0)
+PYTHON ?= python3
+CLANG_FORMAT ?= clang-format-18
+C_SOURCES = native_core.c native_core.h spu_plugin.c tools/spu_run.c tests/bench_core.c
 
-bench-core: bench_core.c native_core.c native_core.h
-	$(CC) $(OPTFLAGS) -std=c11 -Wall -Wextra -Werror bench_core.c native_core.c -o $@
+.PHONY: all core check clean format format-check
+all: core spu_plugin.so
+core: native_core.so spu-run
+
+native_core.so: native_core.c native_core.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -fPIC -shared $< -o $@
+
+spu_plugin.so: spu_plugin.c native_core.c native_core.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -fPIC -shared -I$(QEMU_INCLUDE) $(GLIB_CFLAGS) spu_plugin.c native_core.c -o $@ -pthread $(GLIB_LIBS)
+
+spu-run: tools/spu_run.c native_core.c native_core.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -I. tools/spu_run.c native_core.c -o $@
+
+bench-core: tests/bench_core.c native_core.c native_core.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -I. tests/bench_core.c native_core.c -o $@
+
+check: core
+	mkdir -p build/test-results
+	$(PYTHON) tests/test_native_timing.py --out build/test-results/timing.json
+	$(PYTHON) tests/test_audio_control.py --out build/test-results/audio-control.json
+	set -e; for mode in alu mac move mixed; do \
+	    $(PYTHON) tests/test_native_diff.py --mode $$mode --cases 3000 --out build/test-results/$$mode.json; \
+	done
+	$(PYTHON) -c 'import json,pathlib; reports=[json.loads(pathlib.Path("build/test-results", m+".json").read_text()) for m in ("alu","mac","move","mixed")]; assert all(r["passed"]==r["cases"] and not r["skipped"] and not r["failed"] for r in reports), reports'
+
+format:
+	$(CLANG_FORMAT) -i $(C_SOURCES)
+
+format-check:
+	$(CLANG_FORMAT) --dry-run --Werror $(C_SOURCES)
+
+clean:
+	rm -f spu_plugin.so native_core.so spu-run bench-core
+	rm -rf build

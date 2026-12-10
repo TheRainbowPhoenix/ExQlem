@@ -7,23 +7,7 @@ import argparse,json,os,socket,struct,subprocess,time
 from pathlib import Path
 WORDS=(0x342a0010,0x35ff0010,0x374dff55,0x3cd80700)
 EXPECTED=[0x2a00,0xffffff00,0x4d]
-class QMP:
-    def __init__(self,path):
-        self.s=socket.socket(socket.AF_UNIX);self.s.settimeout(4);self.s.connect(str(path));self.f=self.s.makefile('rwb');self.f.readline();self.call('qmp_capabilities')
-    def call(self,name,**a):
-        self.f.write(json.dumps({'execute':name,'arguments':a}).encode()+b'\n');self.f.flush()
-        while True:
-            line=self.f.readline()
-            if not line:raise EOFError('QMP closed')
-            r=json.loads(line)
-            if 'return' in r:return r['return']
-            if 'error' in r:raise RuntimeError(r)
-    def hmp(self,cmd):return self.call('human-monitor-command',**{'command-line':cmd})
-    def shot(self,p):self.call('screendump',filename=str(Path(p).resolve()))
-    def key(self,k):
-        for down in (True,False):self.call('input-send-event',events=[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':k}}}]);time.sleep(.18)
-    def word(self,addr):return int(self.hmp('xp /1wx %#x'%addr).split()[-1],16)
-    def close(self):self.f.close();self.s.close()
+from qmp import QMP
 
 def checksum(b):
     a=c=0
@@ -63,7 +47,7 @@ class Serial:
         self.write(reg+4,0);time.sleep(.2);self.write(reg+4,1)
         return [self.read(base+0x40040),self.read(base+0x80040),self.read(reg+0x54)]
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--fixture-root',type=Path);p.add_argument('--kind',choices=['comm','tr']);p.add_argument('--qemu');p.add_argument('--kernel');p.add_argument('--plugin',type=Path,default=Path(__file__).with_name('spu_plugin.so'));p.add_argument('--out',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--fixture-root',type=Path);p.add_argument('--kind',choices=['comm','tr']);p.add_argument('--qemu');p.add_argument('--kernel');p.add_argument('--plugin',type=Path,default=Path(__file__).resolve().parents[1] / 'spu_plugin.so');p.add_argument('--out',type=Path);a=p.parse_args()
     if a.fixture_root:
         f=a.fixture_root/'spu'/'smoke.container.bin';f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(b'SPU2CTNR'+struct.pack('>8I',1,1,0,16,*WORDS));print(f);return 0
     if not all((a.kind,a.qemu,a.kernel,a.out)):p.error('kind, qemu, kernel and out required')

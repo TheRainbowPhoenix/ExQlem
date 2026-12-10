@@ -3,11 +3,11 @@
 Pure C runtime. The ROM is supplied locally, not distributed here.
 
 ```
-make QEMU_INCLUDE=/path/to/qemu/include
-python extract_exword_spu.py /path/to/ROM32A.BIN /tmp/stock
-python test_clocked.py /tmp/stock --out /tmp/clocked --fixture /tmp/fixture
-python test_stock_mailbox.py /tmp/stock /path/to/ROM32A.BIN --out /tmp/mailbox.json
-python test_stock_eq.py /tmp/stock --out /tmp/eq.json
+make QEMU_INCLUDE=/path/to/qemu/include/qemu
+python tools/extract_exword_spu.py /path/to/ROM32A.BIN /tmp/stock
+python tests/test_clocked.py /tmp/stock --out /tmp/clocked --fixture /tmp/fixture
+python tests/test_stock_mailbox.py /tmp/stock /path/to/ROM32A.BIN --out /tmp/mailbox.json
+python tests/test_stock_eq.py /tmp/stock --out /tmp/eq.json
 ```
 
 The stock transfer subroutine 0x12cb is unmodified. The clocked test adds a
@@ -29,12 +29,12 @@ DSP DMA, and continuous stock scheduler are not completed. Buffer submission
 0x10008 reaches DMA setup, then waits for completion.
 
 Example integration (use a USB-ready PythonExtra guest, with the supplied
-hello.py generic loader; no Python in the plugin):
+tools/hello.py generic loader; no Python in the plugin):
 
 ```
 SPU_FSI_A_DAC=/tmp/dac.raw SPU_FSI_CHANNELS=2 \
 SPU_FSI_CAPTURE_FRAMES=8000 SPU_FSI_CLOCK_HZ=117964800 \
-python run_program.py --qemu /path/to/qemu-system-sh4eb \
+python tools/run_program.py --qemu /path/to/qemu-system-sh4eb \
   --kernel /path/to/usb-ready.elf --manifest /tmp/fixture/manifest.json \
   --preload --out /tmp/qemu-test --timeout 90
 ```

@@ -1,15 +1,15 @@
 import argparse,contextlib,json,os,socket,subprocess,sys,time,traceback
 from pathlib import Path
-from hh3_probe import QMP
+from qmp import QMP
 from repack import repack
 import usbcomm,demo_xypram
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--qemu',required=True);p.add_argument('--kernel',required=True);p.add_argument('--out',required=True,type=Path);p.add_argument('--plugin',action='store_true');p.add_argument('--no-display',action='store_true');p.add_argument('--memset',action='store_true');p.add_argument('--dual',action='store_true');p.add_argument('--gradient',type=int);p.add_argument('--bus',action='store_true');p.add_argument('--count',type=int,default=128);a=p.parse_args();o=a.out.resolve();o.mkdir(parents=True,exist_ok=True);repack(a.kernel,Path(__file__).with_name('hello.py'),o/'demo.elf');qpath=o/'qmp';qpath.unlink(missing_ok=True)
+    p=argparse.ArgumentParser();p.add_argument('--qemu',required=True);p.add_argument('--kernel',required=True);p.add_argument('--out',required=True,type=Path);p.add_argument('--plugin',action='store_true');p.add_argument('--no-display',action='store_true');p.add_argument('--memset',action='store_true');p.add_argument('--dual',action='store_true');p.add_argument('--gradient',type=int);p.add_argument('--bus',action='store_true');p.add_argument('--count',type=int,default=128);a=p.parse_args();o=a.out.resolve();o.mkdir(parents=True,exist_ok=True);repack(a.kernel,Path(__file__).resolve().parents[1]/'tools'/'hello.py',o/'demo.elf');qpath=o/'qmp';qpath.unlink(missing_ok=True)
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     os.environ['USB_BRIDGE_PORT']=str(port)
     cmd=[a.qemu,'-M','classpad,vram=0x0c000000,usbbridge=usb0','-kernel',str(o/'demo.elf'),'-display','none','-monitor','none','-serial','file:'+str(o/'serial.log'),'-qmp',f'unix:{qpath},server=on,wait=off','-chardev',f'socket,id=usb0,host=127.0.0.1,port={port},server=on,wait=off,nodelay=on','-no-reboot']
-    if a.plugin:cmd+=['-plugin',f'{Path(__file__).with_name("spu_plugin.so").resolve()},path={Path(__file__).parent.resolve()}']
+    if a.plugin:cmd+=['-plugin',f'{Path(__file__).resolve().parents[1]/"spu_plugin.so"},path={Path(__file__).resolve().parents[1]}']
     report={'command':cmd,'plugin':a.plugin}
     with (o/'stderr.log').open('w') as err:
         proc=subprocess.Popen(cmd,stderr=err);c=None

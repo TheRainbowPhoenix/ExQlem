@@ -9,7 +9,7 @@ def run(c,q,out,count=128):
     expected=before[:4]+b'\x5a\xa5'*count+before[-4:]
     ver,echo=c.ping(b'memset');assert ver==5 and echo==b'memset'
     usbcomm.spu_boot(c);c.write_value(0xfe2ffc24,0);c.write_value(0xfe2ffc24,1);c.write_value(reg,0)
-    img=Path(__file__).with_name('memset.bin').read_bytes();c.write(p,img,4);c.write(addr,before,4)
+    img=bytes.fromhex((Path(__file__).parent / 'fixtures' / 'memset.hex').read_text());c.write(p,img,4);c.write(addr,before,4)
     for i,v in enumerate([target>>24,target&0xffffff,0x5aa5,count,0,0,0,0]):c.write_value(com+4*i,v)
     c.write_value(reg+4,0);c.write_value(com+28,1)
     end=time.monotonic()+15;statuses=[]

@@ -9,11 +9,10 @@ from pathlib import Path
 def q23(values):
     return b''.join(struct.pack('>I',(min(max(-0x800000,int(x*(1<<23))),0x7fffff)&0xffffff)<<8) for x in values)
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--qemu',required=True);p.add_argument('--kernel',required=True);p.add_argument('--spu-tools',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--backend',type=Path,default=Path(__file__).parent);p.add_argument('--angles',type=float,nargs='+',default=[22.5,0,45,-22.5]);p.add_argument('--timeout',type=float,default=60);p.add_argument('--chunk',type=int,default=1024);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--qemu',required=True);p.add_argument('--kernel',required=True);p.add_argument('--spu-tools',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--backend',type=Path,default=Path(__file__).resolve().parents[1]);p.add_argument('--angles',type=float,nargs='+',default=[22.5,0,45,-22.5]);p.add_argument('--timeout',type=float,default=60);p.add_argument('--chunk',type=int,default=1024);a=p.parse_args()
     if a.chunk<4 or a.chunk>4096 or a.chunk%4:p.error('--chunk must be a multiple of 4, 4..4096')
-    backend=a.backend.resolve();sys.path.insert(0,str(backend));import usbcomm
-    try:from hh3_smoke import QMP
-    except ImportError:from hh3_probe import QMP
+    backend=a.backend.resolve();sys.path.insert(0,str(backend/'tools'));import usbcomm
+    from qmp import QMP
     o=a.out.resolve();o.mkdir(parents=True,exist_ok=False);up=a.spu_tools.resolve();binary=o/'rend400.bin'
     subprocess.run([sys.executable,str(up/'assembler/main.py'),str(up/'programs/rend400.spu'),str(binary)],check=True)
     code=binary.read_bytes();model=[]

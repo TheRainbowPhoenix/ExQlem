@@ -12,7 +12,7 @@ def hash_(raw): return hashlib.sha256(raw).hexdigest()
 def words(raw): return [v[0] for v in struct.iter_unpack('>I',raw)]
 def signed24(v): return v-(1<<24) if v&(1<<23) else v
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('stock',type=Path);p.add_argument('--core',type=int,choices=(0,1),default=0);p.add_argument('--runner',type=Path,default=Path(__file__).with_name('spu-run'));p.add_argument('--baseline',type=Path,required=True);p.add_argument('--out',type=Path,required=True);a=p.parse_args();d=a.stock/f'dsp{a.core}';raw=(d/'program.bin').read_bytes();assert len(raw)<0x4000*4
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('stock',type=Path);p.add_argument('--core',type=int,choices=(0,1),default=0);p.add_argument('--runner',type=Path,default=Path(__file__).resolve().parents[1]/'spu-run');p.add_argument('--baseline',type=Path,help='Optional independently built comparison executable; defaults to current runner');p.add_argument('--out',type=Path,required=True);a=p.parse_args();d=a.stock/f'dsp{a.core}';raw=(d/'program.bin').read_bytes();assert len(raw)<0x4000*4
  x_orig=(d/'xram32.bin').read_bytes();y=d/'yram32.bin';report={'core':a.core,'pram_sha256':hash_(raw),'copy':[],'fill':[],'bits':[],'transforms':[],'quantums':[1,7,1024,32768]}
  with tempfile.TemporaryDirectory() as td:
   t=Path(td);pram=t/'pram.bin';pram.write_bytes(raw.ljust(0x4000*4,b'\0')+struct.pack('>I',0x3cd80700));xf=t/'in.bin';xo=t/'out.bin';yo=t/'y.bin';ro=t/'regs.bin'
@@ -26,7 +26,7 @@ def main():
    z=json.loads(subprocess.check_output(args,text=True));assert z['stop']==1 and z['pc']==0x4000 and not z['error'],z
    data=xo.read_bytes();rr=ro.read_bytes();sig=(z['cycles'],z['fetches'],z['transfers'],hash_(data),hash_(yo.read_bytes()),hash_(rr));return z,data,words(rr),sig
   def check(entry,regs,x):
-   base=run(a.baseline,entry,regs,x,1024);rs=[]
+   base=run(a.baseline or a.runner,entry,regs,x,1024);rs=[]
    for q in report['quantums']:
     cur=run(a.runner,entry,regs,x,q);assert cur[3]==base[3],(hex(entry),q,cur[3],base[3]);rs.append(dict(quantum=q,cycles=cur[0]['cycles'],fetches=cur[0]['fetches'],xram_sha256=cur[3][3],yram_sha256=cur[3][4],register_sha256=cur[3][5]))
    return cur,rs

@@ -10,7 +10,7 @@ def run(c,q,out,rows=32):
     if not 32<=rows<=528:raise ValueError('rows must be 32..528')
     width=320;vram=0x0c000000;base=0xfe200000;reg=0xfe2ffd00;com=reg+0x38
     usbcomm.spu_boot(c);c.write_value(0xfe2ffc24,0);c.write_value(0xfe2ffc24,1);c.write_value(reg,0)
-    img=Path(__file__).with_name('memset.bin').read_bytes();c.write(base,img,4)
+    img=bytes.fromhex((Path(__file__).parent / 'fixtures' / 'memset.hex').read_text());c.write(base,img,4)
     usbcomm.Screen(c).clear().show();c.write_value(com+28,0);c.write_value(reg+4,0)
     expect=bytearray();stripes=[];start=time.monotonic()
     for i in range(32):

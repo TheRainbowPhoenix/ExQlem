@@ -8,7 +8,7 @@ def words(b):return struct.unpack('>%dI'%(len(b)//4),b)
 def signed(v):v>>=8;return v-(1<<24) if v&(1<<23) else v
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('stock',type=Path,help='directory containing dsp0 and dsp1 extracted images');p.add_argument('--out',type=Path,required=True);a=p.parse_args();b=Path(__file__).parent.resolve();r=a.stock.resolve();report={'boot':[],'fft':[],'crc':[],'division':[],'quantums':[1,2,7,64,1024,32768]}
- def run(args):return json.loads(subprocess.check_output([str(b/'spu-run'),*map(str,args)],text=True))
+ def run(args):return json.loads(subprocess.check_output([str(b.parent/'spu-run'),*map(str,args)],text=True))
  with tempfile.TemporaryDirectory() as td:
   t=Path(td)
   for i in [0,1]:
