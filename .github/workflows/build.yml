@@ -2,7 +2,7 @@ name: Build ExQlem
 
 on:
   push:
-    branches: [main, fix/ci-sh-toolchain-windows-smoke, feat/scif-dma-audio, feat/scif-fifo-serial, fix/scif-tx-ack]
+    branches: [main, fix/ci-sh-toolchain-windows-smoke, feat/scif-dma-audio, feat/scif-fifo-serial, fix/scif-tx-ack, fix/sdl-absolute-no-grab]
   pull_request:
     branches: [main, fix/ci-sh-toolchain-windows-smoke]
   workflow_dispatch:
