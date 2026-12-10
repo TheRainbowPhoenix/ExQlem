@@ -9,6 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from stream_dsp import StreamDSP
 import isa
 import qemu_phys as bus
+try:
+    from native_backend import NativeCore, Unsupported
+except (ImportError, OSError):
+    NativeCore = None
 
 M=0xffffff; GLOBAL=0xfe2ffc00; CPG=0x04150000
 SIZES=(0x28000,0x38000,0xc000)
@@ -42,6 +46,8 @@ class Core(StreamDSP):
         f=self.fetch.gi_frame
         if f is None:return None
         l=f.f_locals;i=l.get('i',0)
+        # Only optimize quiescent loops without loop stack, pending MAC,
+        # pending bus transfer or branch-delay hazards. Relative branch state.
         if self.loops or self.loop_issued or self.mpend or self.pending or self.ufwd:return None
         if l.get('slot_to',-1)>=i:return None
         return (self.pc,tuple(tuple(r) for r in self.bank),tuple(self.acc),self.xlatch,
@@ -51,6 +57,8 @@ class Core(StreamDSP):
         if self.stopped or self.idle:
             if self.idle:self.cycles+=budget
             return []
+        # Bound worker latency. Excess grant is reported rather than silently
+        # claiming all requested instructions were executed in real time.
         left=budget;seen=set();self.effects=[]
         while left>0 and (self.pending is None or self.pending[2]==16):
             if self.executed and self.executed%8192==0 and len(self.mem_reads)>8192:self.mem_reads.clear();self.mem_writes.clear()
@@ -89,10 +97,13 @@ class Controller:
         if (fll>>14)&3==1:fllmul//=2
         pll=32768*fllmul*(((frq>>24)&63)+1) if fllmul and frq else self.pll1_default
         cpu=pll>>(((frq>>20)&15)+1) if fllmul and frq else self.cpu_default
-        spu=(pll,self.pll2,0,0)[(clk>>7)&3]//((clk&63)+1) if not mst&0x200 else 0
+        spu=(pll//2 if fllmul and frq else pll,self.pll2,0,0)[(clk>>7)&3]//((clk&63)+1) if not mst&0x200 else 0
         return cpu,spu
     def reset_core(self,i):
-        if self.cores[i] is not None:self.record(i);self.cores[i]=None
+        if self.cores[i] is not None:
+            self.record(i)
+            if hasattr(self.cores[i],"close"):self.cores[i].close()
+            self.cores[i]=None
         self.started[i]=False;self.remainder[i]=0
     def start(self,i):
         if not self.global_reset or self.rst[i] or self.hold[i]:return
@@ -101,10 +112,26 @@ class Controller:
         base=0xfe200000+i*0x100000
         p,x,y=[unpack(bus.read(base+off,n)) for off,n in zip((0,0x40000,0x80000),SIZES)]
         io={a:get32((GLOBAL if a<0xff40 else GLOBAL+i*0x100000)+4*(a-0xff00))&M for a in isa.IOREG}
-        self.cores[i]=Core(i,p,{j:w>>8 for j,w in enumerate(x)},{j:w>>8 for j,w in enumerate(y)},io);self.started[i]=True
+        args=(i,p,{j:w>>8 for j,w in enumerate(x)},{j:w>>8 for j,w in enumerate(y)},io)
+        mode=os.getenv("SPU_BACKEND","auto")
+        if mode not in ("auto","native","reference"):raise ValueError("SPU_BACKEND must be auto/native/reference")
+        if mode!="reference" and NativeCore is not None:
+            try:self.cores[i]=NativeCore(*args)
+            except Unsupported as e:
+                if mode=="native":raise
+                log("DSP%d native fallback:"%i,e);self.cores[i]=Core(*args)
+        elif mode=="native":raise RuntimeError("native_core.so missing")
+        else:self.cores[i]=Core(*args)
+        if os.getenv('SPU_START_MODE','legacy')=='vector':
+            pc=p[0]&0xffff
+            if hasattr(self.cores[i],'set_start'):self.cores[i].set_start(pc)
+            else:self.cores[i].fetch=self.cores[i].stream(pc)
+        self.started[i]=True
+        log("DSP%d backend"%i,getattr(self.cores[i],"backend","python-reference"))
         log('DSP%d started'%i,'PRAM',','.join('%08x'%w for w in p[:4]))
     def store(self,a,n,v):
         if n!=4:
+            # RAM sub-word writes while running: read merged host cell.
             if a>=0xfe200000 and (a&0xfffff)<0x90000:a&=~3;v=get32(a)
             else:return
         if CPG<=a<CPG+0x100:
@@ -130,7 +157,7 @@ class Controller:
                 if self.rst[i]:self.reset_core(i)
             elif reg==4:
                 self.hold[i]=v&1
-                if self.hold[i]:self.reset_core(i)
+                if self.hold[i]:self.reset_core(i) # observed restart PC0; hold/resume nuance needs probe
                 else:self.start(i)
             elif core:core.external_io(0xff40+reg//4,v)
             return
@@ -142,6 +169,7 @@ class Controller:
         d=self.cores[i]
         if d:
             rec=dict(core=i,thread=d.thread,cycles=d.cycles,executed=d.executed,granted=d.granted,transfers=d.transfers,stop=d.stopped,unknowns=dict(d.unknowns),pc=d.pc)
+            rec.update(d.native_stats() if hasattr(d,"native_stats") else {"backend":"python-reference"})
             self.stats.append(rec);log('stats',rec)
     def flush(self,i,d,effects):
         base=0xfe200000+i*0x100000
@@ -165,6 +193,17 @@ class Controller:
             if d is None or self.hold[i] or self.rst[i] or d.stopped:continue
             grant,self.remainder[i]=divmod(n*spu+self.remainder[i],cpu)
             if grant:jobs.append((i,d,self.pool[i].submit(d.grant,grant)))
-        for i,d,f in jobs:self.flush(i,d,f.result())
+        for _ in range(64):
+            if not jobs:break
+            completed=[]
+            for i,d,f in jobs:
+                self.flush(i,d,f.result())
+                remaining=getattr(d,'unserved',0)
+                if remaining and not d.stopped:completed.append((i,d,remaining))
+            jobs=[(i,d,self.pool[i].submit(d.grant,n,True)) for i,d,n in completed]
+        if jobs:
+            for i,d,f in jobs:self.flush(i,d,f.result())
+            log('native grant backpressure: callback round limit')
     def close(self):
-        for i in (0,1):self.record(i);self.pool[i].shutdown()
+        for i in (0,1):
+            self.pool[i].shutdown();self.reset_core(i)

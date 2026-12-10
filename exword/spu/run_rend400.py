@@ -9,7 +9,8 @@ from pathlib import Path
 def q23(values):
     return b''.join(struct.pack('>I',(min(max(-0x800000,int(x*(1<<23))),0x7fffff)&0xffffff)<<8) for x in values)
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--qemu',required=True);p.add_argument('--kernel',required=True);p.add_argument('--spu-tools',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--backend',type=Path,default=Path(__file__).parent);p.add_argument('--angles',type=float,nargs='+',default=[22.5,0,45,-22.5]);p.add_argument('--timeout',type=float,default=60);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--qemu',required=True);p.add_argument('--kernel',required=True);p.add_argument('--spu-tools',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--backend',type=Path,default=Path(__file__).parent);p.add_argument('--angles',type=float,nargs='+',default=[22.5,0,45,-22.5]);p.add_argument('--timeout',type=float,default=60);p.add_argument('--chunk',type=int,default=1024);a=p.parse_args()
+    if a.chunk<4 or a.chunk>4096 or a.chunk%4:p.error('--chunk must be a multiple of 4, 4..4096')
     backend=a.backend.resolve();sys.path.insert(0,str(backend));import usbcomm
     try:from hh3_smoke import QMP
     except ImportError:from hh3_probe import QMP
@@ -49,7 +50,7 @@ def main():
             time.sleep(.1)
             for addr in (0xfe2ffd00,0xfe3ffd00):c.write_value(addr,0)
             def write(addr,b):
-                for i in range(0,len(b),1024):c.write(addr+i,b[i:i+1024])
+                for i in range(0,len(b),a.chunk):c.write(addr+i,b[i:i+a.chunk])
             write(0xfe200000,code);write(0xfe240004,q23(model));write(0xfe280000,q23(128/(i+.5) for i in range(1024)))
             report['pram_readback']=c.read(0xfe200000,len(code))==code
             for i,angle in enumerate(a.angles):
