@@ -3,6 +3,7 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "system/address-spaces.h"
+#include "system/memory.h"
 #include "audio/audio.h"
 #include "exword_fsi.h"
 
