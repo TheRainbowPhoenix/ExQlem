@@ -148,7 +148,11 @@ struct ExwordMachine {
     int lcd_frames;
 
     /* SCIF (serial) */
-    CharBackend scif_chr;
+    CharBackend scif_chr, scif_dma_chr;
+    QEMUTimer *scif_tx_timer;
+    uint8_t scif_tx[16];
+    unsigned scif_ntx;
+    bool scif_dma_capture;
     uint16_t scsmr, scscr, scfsr, scfcr, sclsr;
     uint8_t scbrr;
     uint8_t scif_rx[16];
@@ -203,7 +207,9 @@ struct ExwordMachine {
     /* DMAC */
     uint32_t dsar[6], ddar[6], dtcr[6], dchcr[6];
     uint16_t dmaor;
-    uint8_t dma2[16];
+    uint32_t dsarb[4], ddarb[4], dtcrb[4];
+    uint16_t dmars[3];
+    MemoryRegion io_dmars;
 
     /* KEYSC */
     uint16_t keys[6], key_flags, key_enable, key_last[6];
@@ -2370,6 +2376,34 @@ static const MemoryRegionOps rtct_ops = {
 /* DMAC (synchronous transfers)                                        */
 /* ------------------------------------------------------------------ */
 
+#define DMA_DE 1u
+#define DMA_TE 2u
+#define DMA_IE 4u
+#define DMA_HE (1u << 19)
+#define DMA_HIE (1u << 18)
+#define DMA_RPT(c) (((c) >> 25) & 7)
+#define DMA_RS(c) (((c) >> 8) & 15)
+static void scif_dma_kick(ExwordMachine *m);
+
+static bool dma_scif_channel(ExwordMachine *m, int ch)
+{
+    uint32_t c=m->dchcr[ch];
+    return DMA_RS(c)==8 && ((m->dmars[ch/2] >> (8*(ch&1))) & 255)==0x21 &&
+           (m->ddar[ch] & 0x1fffffff)==0x0441000c;
+}
+
+static void dma_irq(ExwordMachine *m, int ch)
+{
+    static const int irqs[]={INTR_DMA0,INTR_DMA1,INTR_DMA2,INTR_DMA3,INTR_DMA4,INTR_DMA5};
+    uint32_t c=m->dchcr[ch];
+    if ((c & DMA_DE) && (((c & DMA_TE) && (c & DMA_IE)) ||
+                         ((c & DMA_HE) && (c & DMA_HIE)))) {
+        intr_raise(m,irqs[ch]);
+    } else {
+        intr_ack(m,irqs[ch]);
+    }
+}
+
 static void dma_run(ExwordMachine *m, int ch)
 {
     AddressSpace *as = &address_space_memory;
@@ -2379,6 +2413,14 @@ static void dma_run(ExwordMachine *m, int ch)
     int loops, sz;
     bool quad = false;
 
+    /* SCIF transfers are triggered by FIFO space, never by writing DE. */
+    if (dma_scif_channel(m,ch)) {
+        scif_dma_kick(m);
+        return;
+    }
+    if (DMA_RS(chcr)==8) {
+        return; /* other peripheral requests not modeled here */
+    }
     if (!(chcr & 1) || (chcr & 2) || !(m->dmaor & 1) || (m->dmaor & 6)) {
         return;
     }
@@ -2440,6 +2482,15 @@ static uint64_t dma_read(void *opaque, hwaddr off, unsigned size)
     if (phys == 0xfe008060) {
         return m->dmaor;
     }
+    if (phys >= 0xfe008120 && phys < 0xfe008160 && size == 4) {
+        ch=(phys-0xfe008120)/16;
+        switch (phys&15) {
+        case 0: return m->dsarb[ch];
+        case 4: return m->ddarb[ch];
+        case 8: return m->dtcrb[ch];
+        }
+        return 0;
+    }
     ch = dma_chan(phys);
     if (ch >= 0 && size == 4) {
         switch (phys & 0xf) {
@@ -2465,16 +2516,29 @@ static void dma_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         }
         return;
     }
+    if (phys >= 0xfe008120 && phys < 0xfe008160 && size == 4) {
+        ch=(phys-0xfe008120)/16;
+        switch (phys&15) {
+        case 0: m->dsarb[ch]=v; break;
+        case 4: m->ddarb[ch]=v; break;
+        case 8: m->dtcrb[ch]=v & 0xffffff; break;
+        }
+        return;
+    }
     ch = dma_chan(phys);
     if (ch >= 0 && size == 4) {
         switch (phys & 0xf) {
         case 0: m->dsar[ch] = v; break;
         case 4: m->ddar[ch] = v; break;
         case 8: m->dtcr[ch] = v; break;
-        case 12:
-            m->dchcr[ch] = v;
+        case 12: {
+            uint32_t old=m->dchcr[ch];
+            /* HE and TE are set by hardware and cleared by a zero write. */
+            m->dchcr[ch]=(v & ~(DMA_HE|DMA_TE)) | (old & v & (DMA_HE|DMA_TE));
+            dma_irq(m,ch);
             dma_run(m, ch);
             break;
+        }
         }
     }
 }
@@ -2483,6 +2547,24 @@ static const MemoryRegionOps dma_ops = {
     .read = dma_read, .write = dma_write,
     .endianness = DEVICE_BIG_ENDIAN,
     .valid.min_access_size = 1, .valid.max_access_size = 4,
+};
+
+static uint64_t dmars_read(void *opaque, hwaddr off, unsigned size)
+{
+    ExwordMachine *m=opaque;
+    return off%4==0 && size==2 ? m->dmars[off/4] : 0;
+}
+static void dmars_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    ExwordMachine *m=opaque;
+    if (off%4==0 && size==2) {
+        m->dmars[off/4]=v;
+        scif_dma_kick(m);
+    }
+}
+static const MemoryRegionOps dmars_ops={
+    .read=dmars_read,.write=dmars_write,.endianness=DEVICE_BIG_ENDIAN,
+    .valid.min_access_size=2,.valid.max_access_size=2,
 };
 
 /* ------------------------------------------------------------------ */
@@ -2885,10 +2967,17 @@ static void scif_refresh(ExwordMachine *m)
     } else if (m->scif_nrx > 0) {
         m->scfsr |= FS_DR;
     }
-    m->scfsr |= FS_TEND | FS_TDFE;          /* transmitter drains instantly */
+    static const unsigned ttrg[]={8,4,2,1};
+    m->scfsr &= ~(FS_TEND|FS_TDFE);
+    if (!m->scif_ntx) m->scfsr |= FS_TEND;
+    if (m->scif_ntx <= ttrg[(m->scfcr>>4)&3]) m->scfsr |= FS_TDFE;
+    bool dma_tx=false;
+    for (int ch=0;ch<6;ch++) {
+        if (dma_scif_channel(m,ch) && (m->dchcr[ch]&DMA_DE)) dma_tx=true;
+    }
 
     irq = ((m->scscr & SCR_RIE) && (m->scfsr & 0x93)) ||
-          ((m->scscr & SCR_TIE) && (m->scfsr & FS_TDFE)) ||
+          (!dma_tx && (m->scscr & SCR_TIE) && (m->scfsr & FS_TDFE)) ||
           ((m->scscr & SCR_TEIE) && (m->scfsr & 0x90));
     if (irq != m->scif_irq) {
         m->scif_irq = irq;
@@ -2898,6 +2987,89 @@ static void scif_refresh(ExwordMachine *m)
             intr_ack(m, INTR_SCIF);
         }
     }
+}
+
+/* The synchronous clock is derived from the guest's CPG and BRR settings.
+ * Batches of <=8 bytes are scheduled on virtual time, not host wall time.
+ * Only DMA-originated bytes use the optional second serial backend; this
+ * keeps the ROM-free firmware's diagnostic CPU writes out of audio captures.
+ */
+static uint64_t scif_byte_ns(ExwordMachine *m)
+{
+    AddressSpace *as=&address_space_memory;
+    uint32_t frq=address_space_ldl_be(as,0x04150000,MEMTXATTRS_UNSPECIFIED,NULL);
+    uint32_t pll=address_space_ldl_be(as,0x04150024,MEMTXATTRS_UNSPECIFIED,NULL);
+    uint32_t fll=address_space_ldl_be(as,0x04150050,MEMTXATTRS_UNSPECIFIED,NULL);
+    uint64_t hz=32768;
+    if (pll & 0x1000) hz*=MAX(1u,(fll&2047u)>>(((fll>>14)&3)==1));
+    if (pll & 0x4000) hz*=((frq>>24)&63)+1;
+    hz >>= (frq&15)+1;
+    uint64_t denom=4u*(m->scbrr+1u)*(1u<<(2*(m->scsmr&3)));
+    unsigned bits=(m->scsmr&0x80)?8:10;
+    return MAX(UINT64_C(1), (NANOSECONDS_PER_SECOND*denom*bits + MAX(hz,1)/2)/MAX(hz,1));
+}
+
+static bool scif_dma_ready(ExwordMachine *m,int ch)
+{
+    uint32_t c=m->dchcr[ch];
+    return dma_scif_channel(m,ch) && (c&DMA_DE) &&
+           !(c&DMA_TE) && !(m->dmaor&6) && (m->dmaor&1) &&
+           (m->scscr&0xa0)==0xa0 && !(m->scfcr&4) &&
+           !(c&((3u<<20)|(3u<<3))) && m->dtcr[ch];
+}
+
+static void scif_dma_kick(ExwordMachine *m)
+{
+    if (!m->scif_tx_timer) return;
+    if ((m->scscr&0xa0)==0xa0 && !(m->scfcr&4)) {
+        static const unsigned ttrg[]={8,4,2,1};
+        if (m->scif_ntx<=ttrg[(m->scfcr>>4)&3]) {
+            for (int ch=0;ch<6;ch++) {
+                while (m->scif_ntx<16 && scif_dma_ready(m,ch)) {
+                    uint32_t c=m->dchcr[ch], rpt=DMA_RPT(c);
+                    uint8_t b=address_space_ldub(&address_space_memory,
+                        m->dsar[ch],MEMTXATTRS_UNSPECIFIED,NULL);
+                    m->scif_tx[m->scif_ntx++]=b;
+                    int sm=(c>>12)&3;
+                    if (sm==1) m->dsar[ch]++;
+                    else if (sm==2) m->dsar[ch]--;
+                    m->dtcr[ch]--;
+                    if (ch<4 && rpt>=1 && rpt<=3 && m->dtcr[ch] &&
+                        (c&DMA_HIE) && m->dtcr[ch]==m->dtcrb[ch]/2) {
+                        m->dchcr[ch]|=DMA_HE;
+                        dma_irq(m,ch);
+                    }
+                    if (!m->dtcr[ch]) {
+                        m->dchcr[ch]|=DMA_TE;
+                        if (ch<4 && rpt>=1 && rpt<=3 && m->dtcrb[ch]) {
+                            if (rpt==1 || rpt==3) m->dsar[ch]=m->dsarb[ch];
+                            if (rpt==1 || rpt==2) m->ddar[ch]=m->ddarb[ch];
+                            m->dtcr[ch]=m->dtcrb[ch];
+                        }
+                        dma_irq(m,ch);
+                    }
+                }
+            }
+        }
+        if (m->scif_ntx && !timer_pending(m->scif_tx_timer)) {
+            timer_mod(m->scif_tx_timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+
+                MIN(m->scif_ntx,8u)*scif_byte_ns(m));
+        }
+    }
+    scif_refresh(m);
+}
+
+static void scif_tx_cb(void *opaque)
+{
+    ExwordMachine *m=opaque;
+    if (!(m->scscr&0x20) || (m->scfcr&4)) return;
+    unsigned n=MIN(m->scif_ntx,8u);
+    CharBackend *out=m->scif_dma_capture?&m->scif_dma_chr:&m->scif_chr;
+    if (n && qemu_chr_fe_backend_connected(out))
+        qemu_chr_fe_write_all(out,m->scif_tx,n);
+    m->scif_ntx-=n;
+    memmove(m->scif_tx,m->scif_tx+n,m->scif_ntx);
+    scif_dma_kick(m);
 }
 
 static int scif_can_read(void *opaque)
@@ -2936,7 +3108,7 @@ static uint64_t scif_read(void *opaque, hwaddr off, unsigned size)
         }
         return v;
     case 0x18: return m->scfcr;
-    case 0x1c: return m->scif_nrx;              /* TFDC always 0 */
+    case 0x1c: return (m->scif_ntx<<8)|m->scif_nrx;
     case 0x24: return m->sclsr;
     }
     return 0;
@@ -2962,6 +3134,7 @@ static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         break;
     case 0x18:
         m->scfcr = v & 0x7ff;
+        if (v & 4) { m->scif_ntx=0; timer_del(m->scif_tx_timer); }
         if (v & 2) {                            /* RFRST */
             m->scif_nrx = 0;
         }
@@ -2969,7 +3142,8 @@ static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case 0x24: m->sclsr &= v; break;
     default: return;
     }
-    scif_refresh(m);
+    if (!(m->scscr&0x20)) timer_del(m->scif_tx_timer);
+    scif_dma_kick(m);
 }
 
 static const MemoryRegionOps scif_ops = {
@@ -3555,6 +3729,11 @@ static void exword_reset(void *opaque)
 {
     ExwordMachine *m = opaque;
 
+    if (m->scif_tx_timer) timer_del(m->scif_tx_timer);
+    m->scif_ntx=0;
+    memset(m->dchcr,0,sizeof(m->dchcr));
+    memset(m->dmars,0,sizeof(m->dmars));
+    m->dmaor=0;
     cpu_reset(m->cs);
     m->env->intc_handle = m;
     m->env->intc_vector_cb = exword_vector_cb;
@@ -3733,6 +3912,11 @@ static void exword_init(MachineState *machine)
     add_io(m, &m->io_scif, &scif_ops, "exword.scif", 0x04410000, 0x30, 5);
     add_io(m, &m->io_btu, &btu_ops, "exword.btu", 0xff280000, 0x100, 5);
     m->scfsr = FS_TEND | FS_TDFE;
+    m->scif_tx_timer=timer_new_ns(QEMU_CLOCK_VIRTUAL,scif_tx_cb,m);
+    if (serial_hd(1)) {
+        qemu_chr_fe_init(&m->scif_dma_chr,serial_hd(1),&error_abort);
+        m->scif_dma_capture=true;
+    }
     if (serial_hd(0)) {
         qemu_chr_fe_init(&m->scif_chr, serial_hd(0), &error_abort);
         qemu_chr_fe_set_handlers(&m->scif_chr, scif_can_read, scif_rx, NULL,
@@ -3827,7 +4011,8 @@ static void exword_init(MachineState *machine)
         c->fixed_ns = 30518;
         c->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, tmu_cb, c);
     }
-    add_io(m, &m->io_dma, &dma_ops, "exword.dma", 0xfe008020, 0x13c, 5);
+    add_io(m, &m->io_dma, &dma_ops, "exword.dma", 0xfe008020, 0x140, 5);
+    add_io(m, &m->io_dmars, &dmars_ops, "exword.dmars", 0xfe009000, 12, 5);
     add_io(m, &m->io_key, &key_ops, "exword.keysc", 0x044b0000, 0x20, 5);
     m->key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, key_cb, m);
     timer_mod(m->key_timer, 20000000);
