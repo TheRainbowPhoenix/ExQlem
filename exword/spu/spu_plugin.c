@@ -1,81 +1,51 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Experimental ExQlem TCG plugin: uses only public QEMU plugin v5 APIs.
- * All physical accesses happen on the vCPU callback thread. DSP workers
- * never touch QEMU state directly. One SH vCPU only; no migration support.
- */
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
-#include <dlfcn.h>
-#include <stdio.h>
+ * ClassPad SPU2 pure-C QEMU TCG integration. No Python runtime. Workers own
+ * DSP state during a grant; only the vCPU callback accesses QEMU memory.
+ * Experimental: SH4 TB-count scheduling; not a native sysbus device. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <inttypes.h>
 #include "qemu-plugin.h"
-QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
-static PyObject *ctl, *tick_fn, *store_fn, *close_fn;
-static uint64_t ticks;
-static bool failed;
-static PyObject *read_phys(PyObject *self, PyObject *args) {
-    unsigned long long addr; unsigned int n;
-    if (!PyArg_ParseTuple(args,"KI",&addr,&n)) return NULL;
-    if (!n || n > 0x40000) return PyErr_Format(PyExc_ValueError,"invalid physical read length");
-    GByteArray *b=g_byte_array_new();
-    int rc=qemu_plugin_read_memory_hwaddr(addr,b,n);
-    PyObject *r=rc==QEMU_PLUGIN_HWADDR_OPERATION_OK?PyBytes_FromStringAndSize((char*)b->data,n):PyErr_Format(PyExc_OSError,"physical read %llx + %x: %d",addr,n,rc);
-    g_byte_array_unref(b);return r;
-}
-static PyObject *write_phys(PyObject *self, PyObject *args) {
-    unsigned long long addr;const char *p;Py_ssize_t n;
-    if(!PyArg_ParseTuple(args,"Ky#",&addr,&p,&n))return NULL;
-    if(n<=0 || n>0x40000)return PyErr_Format(PyExc_ValueError,"invalid physical write length");
-    GByteArray *b=g_byte_array_new();g_byte_array_append(b,(const unsigned char*)p,n);
-    int rc=qemu_plugin_write_memory_hwaddr(addr,b);g_byte_array_unref(b);
-    if(rc!=QEMU_PLUGIN_HWADDR_OPERATION_OK)return PyErr_Format(PyExc_OSError,"physical write %llx + %zx: %d",addr,n,rc);
-    Py_RETURN_NONE;
-}
-static PyMethodDef methods[]={{"read",read_phys,METH_VARARGS,NULL},{"write",write_phys,METH_VARARGS,NULL},{NULL,NULL,0,NULL}};
-static struct PyModuleDef mod={PyModuleDef_HEAD_INIT,"qemu_phys",NULL,-1,methods};
-static PyObject *init_mod(void){return PyModule_Create(&mod);}
-static void done(PyObject *r){if(!r){PyErr_Print();failed=true;fprintf(stderr,"SPU plugin disabled by exception\n");}else Py_DECREF(r);}
-static void tb_cb(unsigned cpu,void *opaque){
-    if(failed)return;
-    ticks+=(uintptr_t)opaque;
-    if(ticks<8192)return;
-    uint64_t n=ticks;ticks=0;
-    PyGILState_STATE g=PyGILState_Ensure();done(PyObject_CallFunction(tick_fn,"K",(unsigned long long)n));PyGILState_Release(g);
-}
-static void mem_cb(unsigned cpu,qemu_plugin_meminfo_t info,uint64_t addr,void *opaque){
-    if(failed)return;
-    uint32_t a=addr;
-    if((a&0x1fffff00u)==0x04150000u)a&=0x1fffffffu;
-    else if(a<0xfe200000u || a>=0xfe400000u)return;
-    unsigned n=1u<<qemu_plugin_mem_size_shift(info);
-    if(n>4)return;
-    qemu_plugin_mem_value v=qemu_plugin_mem_get_value(info);
-    uint32_t x=n==1?v.data.u8:n==2?v.data.u16:v.data.u32;
-    PyGILState_STATE g=PyGILState_Ensure();
-    done(PyObject_CallFunction(store_fn,"III",a,n,x));PyGILState_Release(g);
-}
-static void trans(qemu_plugin_id_t id,struct qemu_plugin_tb *tb){
-    size_t n=qemu_plugin_tb_n_insns(tb);
-    qemu_plugin_register_vcpu_tb_exec_cb(tb,tb_cb,QEMU_PLUGIN_CB_NO_REGS,(void*)n);
-    for(size_t i=0;i<n;i++)qemu_plugin_register_vcpu_mem_cb(qemu_plugin_tb_get_insn(tb,i),mem_cb,QEMU_PLUGIN_CB_NO_REGS,QEMU_PLUGIN_MEM_W,NULL);
-}
-static void close_cb(qemu_plugin_id_t id,void *opaque){
-    PyGILState_STATE g=PyGILState_Ensure();done(PyObject_CallNoArgs(close_fn));PyGILState_Release(g);
-}
-QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t *info,int argc,char **argv){
-    if(!info->system_emulation||strcmp(info->target_name,"sh4eb")){fprintf(stderr,"SPU plugin requires sh4eb system emulation\n");return -1;}
-    const char *path=".";for(int i=0;i<argc;i++)if(!strncmp(argv[i],"path=",5))path=argv[i]+5;else return -1;
-    /* Python extension imports need the CPython symbol table global. */
-    if(!dlopen("libpython" PY_VERSION ".so",RTLD_NOW|RTLD_GLOBAL)) {
-        char soname[40];snprintf(soname,sizeof(soname),"libpython%d.%d.so.1.0",PY_MAJOR_VERSION,PY_MINOR_VERSION);
-        if(!dlopen(soname,RTLD_NOW|RTLD_GLOBAL)){fprintf(stderr,"%s\n",dlerror());return -1;}
-    }
-    if(PyImport_AppendInittab("qemu_phys",init_mod)<0)return -1;
-    Py_Initialize();PyObject *sys=PyImport_ImportModule("sys"),*p=PyUnicode_FromString(path);PyList_Insert(PyObject_GetAttrString(sys,"path"),0,p);Py_DECREF(p);Py_DECREF(sys);
-    PyObject *m=PyImport_ImportModule("spu_device");if(!m){PyErr_Print();return -1;}
-    ctl=PyObject_CallMethod(m,"Controller",NULL);Py_DECREF(m);if(!ctl){PyErr_Print();return -1;}
-    tick_fn=PyObject_GetAttrString(ctl,"tick");store_fn=PyObject_GetAttrString(ctl,"store");close_fn=PyObject_GetAttrString(ctl,"close");
-    PyEval_SaveThread();qemu_plugin_register_vcpu_tb_trans_cb(id,trans);qemu_plugin_register_atexit_cb(id,close_cb,NULL);return 0;
-}
+#include "native_core.h"
+QEMU_PLUGIN_EXPORT int qemu_plugin_version=QEMU_PLUGIN_VERSION;
+#define GLOBAL 0xfe2ffc00u
+#define CPG 0x04150000u
+static const unsigned sizes[]={0x28000,0x38000,0xc000}, offsets[]={0,0x40000,0x80000};
+static unsigned bank[4],cpg[64],global_reset,rst[2]={1,1},hold[2]={1,1};
+static uint64_t ticks,quantum=8192,worker_quantum=32768,cpu_default=58982400,pll_default=117964800,pll2,old_cpu,old_spu;
+static unsigned vector_start,latency=2;static bool failed;
+static unsigned fsi_core=1,fsi_capacity=256,fsi_period=0,fsi_base=0,fsi_channels=1;static FILE *fsi_raw[2],*fsi_dac[2];
+static unsigned fsi_rate,fsi_hz,fsi_threshold=32,fsi_bit=0,fsi_vector=4;static uint64_t fsi_limit,fsi_written[2],fsi_captured_silent[2];static bool fsi_started[2];
+static unsigned mailbox_irq;
+static GByteArray *buf,*write_buf;
+typedef struct { Core *core;pthread_t thread;pthread_mutex_t lock;pthread_cond_t wake,done;unsigned job,n,ready,quit;uint64_t rem,requested; } Worker;
+static Worker w[2];
+static uint32_t be(const unsigned char*p,unsigned n){uint32_t x=0;while(n--)x=x<<8|*p++;return x;}
+static bool read_phys(uint32_t a,unsigned n){if(qemu_plugin_read_memory_hwaddr(a,buf,n)==QEMU_PLUGIN_HWADDR_OPERATION_OK)return true;fprintf(stderr,"SPU: physical read fault %08x/%u\n",a,n);failed=true;return false;}
+static uint32_t get(uint32_t a,unsigned n){return read_phys(a,n)?be(buf->data,n):0;}
+static void put(uint32_t a,unsigned n,uint32_t v){unsigned char b[4];for(unsigned j=0;j<n;j++)b[n-j-1]=v>>(8*j);g_byte_array_set_size(write_buf,n);memcpy(write_buf->data,b,n);if(qemu_plugin_write_memory_hwaddr(a,write_buf)!=QEMU_PLUGIN_HWADDR_OPERATION_OK){fprintf(stderr,"SPU: physical write fault %08x/%u\n",a,n);failed=true;}}
+static unsigned io_valid(unsigned a){return a==0xff00||a==0xff01||a==0xff02||a==0xff04||a==0xff05||a==0xff06||(a>=0xff09&&a<=0xff0b)||(a>=0xff10&&a<=0xff17)||(a>=0xff20&&a<=0xff23)||(a>=0xff40&&a<=0xff43)||(a>=0xff46&&a<=0xff5d)||(a>=0xff80&&a<=0xff96&&((a-0xff80)%8)<7)||(a>=0xffa0&&a<=0xffa9&&((a-0xffa0)%4)<2);}
+static uint32_t ioaddr(unsigned i,unsigned a){return GLOBAL+(a<0xff40?0:i*0x100000)+4*(a-0xff00);}
+static void *worker(void *opaque){Worker *p=opaque;pthread_mutex_lock(&p->lock);for(;;){while(!p->job&&!p->quit)pthread_cond_wait(&p->wake,&p->lock);if(p->quit)break;unsigned n=p->job;Core*d=p->core;pthread_mutex_unlock(&p->lock);unsigned e=spu_run(d,n);pthread_mutex_lock(&p->lock);p->n=e;p->job=0;p->ready=1;pthread_cond_signal(&p->done);}pthread_mutex_unlock(&p->lock);return NULL;}
+static void submit(unsigned i,unsigned n){Worker*p=&w[i];pthread_mutex_lock(&p->lock);p->job=n;p->ready=0;pthread_cond_signal(&p->wake);pthread_mutex_unlock(&p->lock);}
+static void wait_worker(unsigned i){Worker*p=&w[i];pthread_mutex_lock(&p->lock);while(!p->ready)pthread_cond_wait(&p->done,&p->lock);pthread_mutex_unlock(&p->lock);}
+#define S(k) spu_stat(d,k)
+static void record(unsigned i){Core*d=w[i].core;if(!d)return;fprintf(stderr,"SPU: stats {'core': %u, 'thread': 'DSP%u_C', 'cycles': %"PRIu64", 'executed': %"PRIu64", 'granted': %"PRIu64", 'transfers': %"PRIu64", 'pc': %"PRIu64", 'stop': %"PRIu64", 'unknowns': ",i,i,S(SPU_CYCLES),S(SPU_EXECUTED),w[i].requested,S(SPU_TRANSFERS),S(SPU_PC),S(SPU_STOP));if(S(SPU_ERROR))fprintf(stderr,"{'native-error-%"PRIu64"-word-%08"PRIx64"': 1}",S(SPU_ERROR),S(SPU_FAULT_WORD));else fputs("{}",stderr);fprintf(stderr,", 'backend': 'pure-c', 'fetches': %"PRIu64", 'xreads': %"PRIu64", 'yreads': %"PRIu64", 'bus_latency': %"PRIu64"}\n",S(SPU_FETCHES),S(SPU_X_READS),S(SPU_Y_READS),S(SPU_LATENCY));}
+static void reset(unsigned i){record(i);if(w[i].core){if(i==fsi_core)for(unsigned j=0;j<2;j++)if(fsi_raw[j]||fsi_dac[j]){fprintf(stderr,"SPU: FSI%u accepted=%"PRIu64" drained=%"PRIu64" overflow=%"PRIu64" underrun=%"PRIu64" queued=%"PRIu64"\n",j,spu_fsi_stat(w[i].core,j,1),spu_fsi_stat(w[i].core,j,2),spu_fsi_stat(w[i].core,j,3),spu_fsi_stat(w[i].core,j,4),spu_fsi_stat(w[i].core,j,0));if(fsi_raw[j])fflush(fsi_raw[j]);if(fsi_dac[j]){fflush(fsi_dac[j]);fprintf(stderr,"SPU: DAC%u frames=%"PRIu64" silent=%"PRIu64" irqs=%"PRIu64" entries=%"PRIu64" captured_words=%"PRIu64"\n",j,spu_fsi_stat(w[i].core,j,5),spu_fsi_stat(w[i].core,j,6),spu_fsi_stat(w[i].core,j,7),spu_irq_entries(w[i].core),fsi_written[j]);fprintf(stderr,"SPU: DAC%u captured_silent_words=%"PRIu64"\n",j,fsi_captured_silent[j]);}fsi_started[j]=false;}spu_free(w[i].core);}w[i].core=NULL;w[i].rem=w[i].requested=0;}
+static void start(unsigned i){if(!global_reset||rst[i]||hold[i]||w[i].core)return;if(bank[0]!=255||bank[1]!=0xff00||bank[2]!=255||bank[3]!=0xff00){fprintf(stderr,"SPU: DSP%u refused unsupported bank profile\n",i);return;}Core*d=spu_new();if(!d){failed=true;return;}uint32_t *p=malloc(sizes[1]);if(!p){spu_free(d);failed=true;return;}uint32_t base=0xfe200000+i*0x100000;unsigned pc=0;for(unsigned r=0;r<3;r++){if(!read_phys(base+offsets[r],sizes[r])){free(p);spu_free(d);return;}for(unsigned j=0;j<sizes[r]/4;j++)p[j]=be(buf->data+4*j,4)>>(r?8:0);if(!r){pc=p[0]&65535;if(spu_program(d,p,sizes[r]/4)){free(p);spu_free(d);failed=true;return;}}else spu_load(d,r-1,p,sizes[r]/4);}free(p);for(unsigned a=0xff00;a<=0xffa9;a++)if(io_valid(a))spu_set(d,SPU_IO,a,get(ioaddr(i,a),4)>>(a==0xff0a?8:0));spu_bus_latency(d,latency);if(vector_start)spu_start_pc(d,pc);if(mailbox_irq)spu_irq_route(d,16,3);if(i==fsi_core){spu_fsi_map(d,fsi_base);for(unsigned j=0;j<2;j++)if(fsi_raw[j]||fsi_dac[j]){spu_fsi_config(d,j,fsi_capacity,fsi_period);spu_fsi_frame_words(d,j,fsi_channels);if(fsi_dac[j]){spu_fsi_clock(d,j,fsi_hz,fsi_rate);spu_fsi_irq(d,j,fsi_threshold,fsi_bit,fsi_vector);}}}w[i].core=d;fprintf(stderr,"SPU: DSP%u started pure-c PC=%04x\n",i,vector_start?pc:0);}
+static void rate(uint64_t *cpu,uint64_t *spu){unsigned fll=cpg[0x50/4],frq=cpg[0],clk=cpg[0x3c/4],mul=fll&0x7ff;if(((fll>>14)&3)==1)mul/=2;uint64_t pll=mul&&frq?32768ull*mul*(((frq>>24)&63)+1):pll_default;*cpu=mul&&frq?pll>>(((frq>>20)&15)+1):cpu_default;uint64_t source[]={mul&&frq?pll/2:pll,pll2,0,0};*spu=cpg[0x38/4]&0x200?0:source[(clk>>7)&3]/((clk&63)+1);}
+static void flush(unsigned i){Core*d=w[i].core;const Effect *es=spu_effects(d);uint32_t base=0xfe200000+i*0x100000;for(unsigned j=0;j<w[i].n;j++){const Effect*e=&es[j];unsigned a=e->addr,v=e->value;if(e->sp==SPU_X||e->sp==SPU_Y){unsigned r=e->sp+1;if(a<sizes[r]/4)put(base+offsets[r]+a*4,4,v<<8);}else if(e->sp==SPU_IO){if(io_valid(a))put(ioaddr(i,a),4,v<<(a==0xff0a?8:0));}else if(e->sp==SPU_FSI_TX){if(i==fsi_core&&a<2&&fsi_raw[a]){unsigned char b[3]={v>>16,v>>8,v};if(fwrite(b,1,3,fsi_raw[a])!=3){failed=true;fprintf(stderr,"SPU: FSI capture write failed\n");}}}else if(e->sp==SPU_FSI_DAC){if(i==fsi_core&&a<2&&fsi_dac[a]&&(!fsi_limit||fsi_written[a]<fsi_limit*fsi_channels)){unsigned char b[3]={v>>16,v>>8,v};if(fwrite(b,1,3,fsi_dac[a])!=3)failed=true;fsi_written[a]++;if(e->aux&0x100)fsi_captured_silent[a]++;}}else if(e->sp==SPU_BT_WRITE)put(a,e->aux,v);else if(e->sp==SPU_BT_READ){spu_read_done(d,get(a,e->aux),v);for(unsigned r=0xff5a;r<=0xff5c;r++)put(ioaddr(i,r),4,spu_get(d,SPU_IO,r));}}}
+static bool runnable(unsigned i){Core*d=w[i].core;if(!d||hold[i]||rst[i]||spu_stat(d,SPU_ERROR))return false;return !spu_stat(d,SPU_STOP)||(spu_stat(d,SPU_STOP)==2&&(mailbox_irq||(i==fsi_core&&(fsi_dac[0]||fsi_dac[1]))))||(i==fsi_core&&(fsi_started[0]||fsi_started[1]));}
+static void tick(uint64_t n){uint64_t cpu,spu;rate(&cpu,&spu);if(cpu!=old_cpu||spu!=old_spu){fprintf(stderr,"SPU: clock CPU=%"PRIu64" SPU=%"PRIu64"\n",cpu,spu);old_cpu=cpu;old_spu=spu;}if(!cpu||!spu)return;uint64_t left[2]={0,0};for(unsigned i=0;i<2;i++)if(runnable(i)){uint64_t t=n*spu+w[i].rem;left[i]=t/cpu;w[i].rem=t%cpu;w[i].requested+=left[i];}for(unsigned round=0;left[0]||left[1];round++){if(round==256){fprintf(stderr,"SPU: excessive callback grant; stopping\n");failed=true;return;}unsigned jobs[2]={0,0};for(unsigned i=0;i<2;i++)if(left[i]){jobs[i]=left[i]>worker_quantum?worker_quantum:left[i];submit(i,jobs[i]);}for(unsigned i=0;i<2;i++)if(jobs[i])wait_worker(i);/* All DSP workers stopped before applying memory effects. */for(unsigned i=0;i<2;i++)if(jobs[i]){flush(i);Core*d=w[i].core;if(i==fsi_core)for(unsigned j=0;j<2;j++)if(fsi_dac[j]){if(!fsi_started[j]&&spu_fsi_stat(d,j,0)>=fsi_capacity){spu_fsi_enable(d,j,1);fsi_started[j]=true;}if(fsi_written[j]&&fsi_written[j]%1024<256)fflush(fsi_dac[j]);if(fsi_limit&&fsi_written[j]>=fsi_limit*fsi_channels){fflush(fsi_dac[j]);}}left[i]=runnable(i)?left[i]-jobs[i]+spu_stat(d,SPU_UNSERVED):0;}}}
+static void store(uint32_t a,unsigned n,unsigned v){if(n!=4){if(a>=0xfe200000&&(a&0xfffff)<0x90000){a&=~3u;v=get(a,4);}else return;}if(a>=CPG&&a<CPG+0x100){cpg[(a-CPG)/4]=v;return;}unsigned i=(a>>20)&1,off=a&0xfffff;Core*d=w[i].core;if(off>=0xffc00&&off<0xffd00){unsigned r=off-0xffc00;if(r==0||r==4||r==16||r==20)bank[(r>>4)*2+((r>>2)&1)]=v;if(r==0x24){global_reset=v&1;if(!global_reset)for(unsigned j=0;j<2;j++){reset(j);rst[j]=hold[j]=1;put(ioaddr(j,0xff40),4,1);put(ioaddr(j,0xff41),4,1);}}for(unsigned j=0;j<2;j++)if(w[j].core)spu_set(w[j].core,SPU_IO,0xff00+r/4,v>>(r==0x28?8:0));return;}if(off>=0xffd00){unsigned r=off-0xffd00;if(r==0){rst[i]=v&1;if(rst[i])reset(i);else start(i);}else if(r==4){hold[i]=v&1;if(hold[i])reset(i);else start(i);}else if(d)spu_set(d,SPU_IO,0xff40+r/4,v);return;}if(d)for(unsigned r=0;r<3;r++)if(off>=offsets[r]&&off-offsets[r]<sizes[r]){unsigned j=(off-offsets[r])/4;if(!r)spu_word(d,j,v);else spu_set(d,r-1,j,v>>8);return;}}
+static void tb_cb(unsigned cpu,void *opaque){(void)cpu;if(failed)return;ticks+=(uintptr_t)opaque;if(ticks>=quantum){uint64_t n=ticks;ticks=0;tick(n);}}
+static void mem_cb(unsigned cpu,qemu_plugin_meminfo_t info,uint64_t addr,void *opaque){(void)cpu;(void)opaque;if(failed)return;uint32_t a=addr;if((a&0x1fffff00u)==CPG)a&=0x1fffffffu;else if(a<0xfe200000||a>=0xfe400000)return;unsigned n=1u<<qemu_plugin_mem_size_shift(info);if(n>4)return;qemu_plugin_mem_value v=qemu_plugin_mem_get_value(info);store(a,n,n==1?v.data.u8:n==2?v.data.u16:v.data.u32);}
+static void trans(qemu_plugin_id_t id,struct qemu_plugin_tb *tb){(void)id;size_t n=qemu_plugin_tb_n_insns(tb);qemu_plugin_register_vcpu_tb_exec_cb(tb,tb_cb,QEMU_PLUGIN_CB_NO_REGS,(void*)n);for(size_t i=0;i<n;i++)qemu_plugin_register_vcpu_mem_cb(qemu_plugin_tb_get_insn(tb,i),mem_cb,QEMU_PLUGIN_CB_NO_REGS,QEMU_PLUGIN_MEM_W,NULL);}
+static void close_cb(qemu_plugin_id_t id,void *opaque){(void)id;(void)opaque;for(unsigned i=0;i<2;i++){pthread_mutex_lock(&w[i].lock);w[i].quit=1;pthread_cond_signal(&w[i].wake);pthread_mutex_unlock(&w[i].lock);pthread_join(w[i].thread,NULL);reset(i);pthread_cond_destroy(&w[i].wake);pthread_cond_destroy(&w[i].done);pthread_mutex_destroy(&w[i].lock);}for(unsigned j=0;j<2;j++){if(fsi_raw[j])fclose(fsi_raw[j]);if(fsi_dac[j])fclose(fsi_dac[j]);}g_byte_array_unref(buf);g_byte_array_unref(write_buf);}
+static uint64_t envnum(const char *n,uint64_t def){const char*p=getenv(n);if(!p)return def;char *e;uint64_t x=strtoull(p,&e,0);if(*e){fprintf(stderr,"SPU: bad %s\n",n);return 0;}return x;}
+QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t *info,int argc,char **argv){if(!info->system_emulation||strcmp(info->target_name,"sh4eb"))return -1;for(int i=0;i<argc;i++)if(strncmp(argv[i],"path=",5))return -1;const char *mode=getenv("SPU_START_MODE");if(mode&&strcmp(mode,"legacy")&&strcmp(mode,"vector"))return -1;vector_start=mode&&!strcmp(mode,"vector");mode=getenv("SPU_BACKEND");if(mode&&strcmp(mode,"native")&&strcmp(mode,"auto")){fprintf(stderr,"SPU: this plugin is pure C; use separate reference plugin\n");return -1;}quantum=envnum("SPU_TB_QUANTUM",8192);worker_quantum=envnum("SPU_NATIVE_QUANTUM",32768);latency=envnum("SPU_BUS_CYCLES",2);cpu_default=envnum("SPU_CPU_HZ",58982400);pll_default=envnum("SPU_PLL1_HZ",117964800);pll2=envnum("SPU_PLL2_HZ",0);if(!quantum||quantum>65536||!worker_quantum||worker_quantum>65536||!latency||latency>65536||!cpu_default)return -1;fsi_core=envnum("SPU_FSI_CORE",1);fsi_capacity=envnum("SPU_FSI_CAPACITY",256);fsi_period=envnum("SPU_FSI_PERIOD",0);fsi_base=envnum("SPU_FSI_BASE",0);fsi_channels=envnum("SPU_FSI_CHANNELS",1);if(!fsi_channels||fsi_channels>8||fsi_capacity%fsi_channels||fsi_core>1||!fsi_capacity||fsi_capacity>511||fsi_base>0xfec0||(fsi_base&15))return -1;for(unsigned j=0;j<2;j++){const char*path=getenv(j?"SPU_FSI_B_RAW":"SPU_FSI_A_RAW");if(path&&!(fsi_raw[j]=fopen(path,"wb"))){for(unsigned k=0;k<j;k++)if(fsi_raw[k])fclose(fsi_raw[k]);return -1;}}fsi_rate=envnum("SPU_FSI_RATE",8000);fsi_hz=envnum("SPU_FSI_CLOCK_HZ",29491200);fsi_threshold=envnum("SPU_FSI_THRESHOLD",32);fsi_bit=envnum("SPU_FSI_IRQ_BIT",0);fsi_vector=envnum("SPU_FSI_IRQ_VECTOR",4);fsi_limit=envnum("SPU_FSI_CAPTURE_FRAMES",0);mailbox_irq=envnum("SPU_MAILBOX_IRQ",0);if(!fsi_rate||fsi_hz<fsi_rate||fsi_bit>=24||!fsi_vector||fsi_vector>7)return -1;for(unsigned j=0;j<2;j++){const char*path=getenv(j?"SPU_FSI_B_DAC":"SPU_FSI_A_DAC");if(path&&(fsi_threshold>=fsi_capacity/fsi_channels||!(fsi_dac[j]=fopen(path,"wb"))))return -1;}buf=g_byte_array_new();write_buf=g_byte_array_new();for(unsigned i=0;i<2;i++){pthread_mutex_init(&w[i].lock,NULL);pthread_cond_init(&w[i].wake,NULL);pthread_cond_init(&w[i].done,NULL);if(pthread_create(&w[i].thread,NULL,worker,&w[i]))return -1;}qemu_plugin_register_vcpu_tb_trans_cb(id,trans);qemu_plugin_register_atexit_cb(id,close_cb,NULL);fprintf(stderr,"SPU: pure C plugin loaded (2 pthread workers, no Python runtime)\n");return 0;}

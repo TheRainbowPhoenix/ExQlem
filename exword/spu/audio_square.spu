@@ -1,0 +1,26 @@
+# Original synthetic test program: stereo 400 Hz square wave if played at 8 kHz.
+# No uploaded PCM table or host oscillator. Every output word is a DSP store.
+    JMP start
+start:
+    LDI b0, $0009
+    REP #400, outer
+    NOP
+    NOP
+    LDI r2, #0x40000
+    REP #10, positive
+    NOP
+    NOP
+    NOP || st IO[b0], r2
+positive:
+    NOP || st IO[b0], r2
+    LDI r2, #-0x40000
+    REP #10, negative
+    NOP
+    NOP
+    NOP || st IO[b0], r2
+negative:
+    NOP || st IO[b0], r2
+outer:
+    NOP
+    STI IO[$FF55], #90
+    HALT
