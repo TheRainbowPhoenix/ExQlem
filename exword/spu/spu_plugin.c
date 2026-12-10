@@ -465,9 +465,9 @@ static void instrument_tb(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
 {
     (void)id;
     size_t n = qemu_plugin_tb_n_insns(tb);
-    qemu_plugin_register_vcpu_tb_exec_cb(tb, tb_cb, QEMU_PLUGIN_CB_NO_REGS, (void *)n);
+    qemu_plugin_register_vcpu_tb_exec_cb(tb, on_tb_execution, QEMU_PLUGIN_CB_NO_REGS, (void *)n);
     for (size_t i = 0; i < n; i++)
-        qemu_plugin_register_vcpu_mem_cb(qemu_plugin_tb_get_insn(tb, i), mem_cb,
+        qemu_plugin_register_vcpu_mem_cb(qemu_plugin_tb_get_insn(tb, i), on_memory_store,
                                          QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_W, NULL);
 }
 static void shutdown_plugin(qemu_plugin_id_t id, void *opaque)
@@ -571,11 +571,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         pthread_mutex_init(&w[i].lock, NULL);
         pthread_cond_init(&w[i].wake, NULL);
         pthread_cond_init(&w[i].done, NULL);
-        if (pthread_create(&w[i].thread, NULL, worker, &w[i]))
+        if (pthread_create(&w[i].thread, NULL, worker_main, &w[i]))
             return -1;
     }
-    qemu_plugin_register_vcpu_tb_trans_cb(id, trans);
-    qemu_plugin_register_atexit_cb(id, close_cb, NULL);
+    qemu_plugin_register_vcpu_tb_trans_cb(id, instrument_tb);
+    qemu_plugin_register_atexit_cb(id, shutdown_plugin, NULL);
     fprintf(stderr, "SPU: pure C plugin loaded (2 pthread workers, no Python runtime)\n");
     return 0;
 }
