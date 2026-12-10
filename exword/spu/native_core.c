@@ -1748,8 +1748,8 @@ void spu_set(Core *d, unsigned sp, unsigned a, unsigned v)
         } else if (d->irq_routing && a == 0xff4c) {
             d->pending_irq &= v;
             d->io[0xff4b] = d->io[0xff4c] = d->pending_irq;
-        } else if ((d->fsi[0].register_irq || d->fsi[1].register_irq) &&
-                   a >= d->fsi_base + 0x80 && a <= d->fsi_base + 0x82) {
+        } else if ((d->fsi[0].register_irq || d->fsi[1].register_irq) && a >= d->fsi_base + 0x80 &&
+                   a <= d->fsi_base + 0x82) {
             io_write(d, a, v);
         } else
             d->io[a] = v & M24;

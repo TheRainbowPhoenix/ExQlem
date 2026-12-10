@@ -185,8 +185,8 @@ static void reset_core(unsigned i)
                     fsi_started[j] = false;
                 }
         if (dma_enabled)
-            fprintf(stderr, "SPU: DSP%u DMA transfers=%" PRIu64 " fault=%d\n", i,
-                    dma_words[i], dma_fault[i]);
+            fprintf(stderr, "SPU: DSP%u DMA transfers=%" PRIu64 " fault=%d\n", i, dma_words[i],
+                    dma_fault[i]);
         spu_free(w[i].core);
     }
     w[i].core = NULL;
@@ -426,7 +426,8 @@ static bool core_can_run(unsigned i)
         return false;
     return !spu_stat(d, SPU_STOP) ||
            (spu_stat(d, SPU_STOP) == 2 &&
-            (mailbox_irq || dma_enabled || (i == fsi_core && (fsi_clocked(0) || fsi_clocked(1))))) ||
+            (mailbox_irq || dma_enabled ||
+             (i == fsi_core && (fsi_clocked(0) || fsi_clocked(1))))) ||
            (i == fsi_core && (fsi_started[0] || fsi_started[1]));
 }
 static void grant_dsp_cycles(uint64_t n)
@@ -477,7 +478,8 @@ static void grant_dsp_cycles(uint64_t n)
                             }
                             if (fsi_dac[j] && fsi_written[j] && fsi_written[j] % 1024 < 256)
                                 fflush(fsi_dac[j]);
-                            if (fsi_dac[j] && fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
+                            if (fsi_dac[j] && fsi_limit &&
+                                fsi_written[j] >= fsi_limit * fsi_channels) {
                                 fflush(fsi_dac[j]);
                             }
                         }

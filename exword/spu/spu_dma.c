@@ -36,8 +36,8 @@ static uint32_t swap_external_word(uint32_t word, uint32_t control)
     return word;
 }
 
-static uint32_t increment_address(Core *core, unsigned channel, uint32_t offset,
-                                  uint32_t control, bool destination)
+static uint32_t increment_address(Core *core, unsigned channel, uint32_t offset, uint32_t control,
+                                  bool destination)
 {
     unsigned fixed = destination ? DEST_FIXED : SOURCE_FIXED;
     if (control & fixed)
