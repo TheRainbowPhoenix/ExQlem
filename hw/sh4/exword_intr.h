@@ -96,7 +96,8 @@ static const ExwIntr exw_intr_table[EXW_NR_INTR] = {
     { "DMA3", 0x860, 4, 12, 1, 3 },
     { "RTMU3", 0x900, 4, 4, 2, 0 },
     { "RTMU0", 0x9e0, 9, 12, 6, 3 },
-    { "USB0", 0x620, 5, 4, 9, 1 },
+    /* SH7305 USB0: IPRF[7:4], IMR9 bit 1, event 0xa20. */
+    { "USB0", 0xa20, 5, 4, 9, 1 },
     { "ATI", 0xa80, 10, 12, 10, 2 },
     { "PRI", 0xaa0, 10, 12, 10, 1 },
     { "CUI", 0xac0, 10, 12, 10, 0 },

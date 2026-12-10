@@ -3290,7 +3290,8 @@ static void usb_update_irq(ExwordMachine *m)
     if (u->bempsts & u->bempenb) { st |= UI_BEMP; }
     if (u->nrdysts & u->nrdyenb) { st |= UI_NRDY; }
     if (u->brdysts & u->brdyenb) { st |= UI_BRDY; }
-    irq = (st & u->intenb0 & 0xfe00) != 0;
+    /* BRDY (bit 8) signals received data to the interrupt-driven driver. */
+    irq = (st & u->intenb0 & 0xff00) != 0;
     if (irq) {
         intr_raise(m, INTR_USB0);
     } else {
