@@ -47,14 +47,21 @@ static int tc_read(u8 reg, u8 *out, int n)
         WT(2, -8);
     }
     ICCR = 0xc0; ICSR = 0; WT(1, -9);
+    /* Match gint's final DTE ISR: mask DTE, read the final byte, then
+     * poll BUSY with dummy ICDR accesses before disabling the controller. */
+    ICIC &= ~1;
     out[n - 1] = ICDR;
+    for (int i = 0; i < 3000000 && (ICSR & 0x10); i++) {
+        ICDR = ICDR;
+    }
+    if (ICSR & 0x10) return -10;
     ICIC = 0; ICSR = 0; ICCR = 0;
     return 0;
 }
 void _main(void)
 {
     volatile u16 *vram = (volatile u16 *)0xac100000; /* RGB565 big-endian, clear of the test code at 0x8c010000 */
-    u8 b[8];
+    u8 b[16];
     int r, n;
 
     scif_init();
@@ -73,7 +80,7 @@ void _main(void)
     r = tc_read(0x68, b, 2);
     check("touch status read ok", r == 0);
     check("touch status = 0x43 (pen down)", b[0] == 0x43);
-    r = tc_read(0x84, b, 6);
+    r = tc_read(0x84, b, 16);
     check("touch data read ok", r == 0);
     {
         int rx = ((b[0] << 8) | b[1]) >> 4, ry = ((b[2] << 8) | b[3]) >> 4;
@@ -84,6 +91,8 @@ void _main(void)
         check("touch y ~264", ty >= 263 && ty <= 265);
         check("touch z nonzero", z != 0);
     }
+    r = tc_read(0x84, b, 16);
+    check("touch repeated 16-byte transaction and STOP", r == 0);
     puts_("CP KEYWAIT\n");
     for (n = 0; n < 200000000 && !(KIU0 & 0x400); n++) { }
     check("EXE key (row1 col2) in KIU0", (KIU0 & 0x400) != 0);

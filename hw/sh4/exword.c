@@ -861,7 +861,13 @@ static void i2c_cb(void *opaque)
     case I_RECVWAIT:
         break;
     case I_FRAME:
-        if (m->req_data && (m->wr || m->req_send_in_read)) {
+        /* STOP wins over dummy ICDR writes made while polling BUSY.
+         * Otherwise those writes can keep the bus busy indefinitely. */
+        if (m->req_stop) {
+            m->req_stop = m->req_data = m->req_send_in_read = false;
+            i2c_sched(m, 1);
+            m->istate = I_STOPLO;
+        } else if (m->req_data && (m->wr || m->req_send_in_read)) {
             i2c_sched(m, 1);
             m->ibuf = m->icdr;
             m->req_data = m->req_send_in_read = false;
@@ -875,10 +881,6 @@ static void i2c_cb(void *opaque)
             m->req_start = false;
             i2c_sched(m, 1);
             m->istate = I_STARTHI;
-        } else if (m->req_stop) {
-            m->req_stop = false;
-            i2c_sched(m, 1);
-            m->istate = I_STOPLO;
         } else if (!m->wr) {
             i2c_sched(m, 1);
             m->ibit = 7;
@@ -928,7 +930,14 @@ static void i2c_cb(void *opaque)
             intr_raise(m, INTR_DTEI);
         }
         i2c_sched(m, m->iccl);
-        m->istate = I_FRAME;
+        /* Complete the last receive byte before STOP, without entering
+         * FRAME (which can start an unwanted additional receive). */
+        if (m->req_stop) {
+            m->req_stop = m->req_data = m->req_send_in_read = false;
+            m->istate = I_STOPLO;
+        } else {
+            m->istate = I_FRAME;
+        }
         break;
     case I_STOPLO:
         m->scl = true;
@@ -955,7 +964,8 @@ static uint64_t i2c_read(void *opaque, hwaddr off, unsigned size)
             m->dte = false;
             intr_ack(m, INTR_DTEI);
         }
-        if (!m->wr && m->istate == I_FRAME) {
+        if (!m->wr && m->istate == I_FRAME && !m->req_stop &&
+            !m->rack) {
             m->istate = I_RECVBITHI;
             m->ibit = 7;
             i2c_sched(m, 1);
@@ -982,6 +992,12 @@ static void i2c_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 
     switch (off) {
     case 0x00:
+        /* The ClassPad driver reads/writes ICDR while waiting for STOP.
+         * These are not new transactions and must not cancel the STOP. */
+        if (m->req_stop || m->istate == I_STOPLO ||
+            m->istate == I_STOPHI) {
+            break;
+        }
         m->icdr = v;
         m->dte = false;
         m->req_data = true;
