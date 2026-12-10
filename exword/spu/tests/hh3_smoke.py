@@ -54,7 +54,7 @@ def main():
     if not all((a.kind,a.qemu,a.kernel,a.out)):p.error('kind, qemu, kernel and out required')
     o=a.out.resolve();o.mkdir(parents=True,exist_ok=False);path=o/'qmp';report={'kind':a.kind,'expected':EXPECTED}
     with socket.socket() as reserve:reserve.bind(('127.0.0.1',0));port=reserve.getsockname()[1]
-    cmd=[a.qemu,'-M','classpad,vram=0x0c000000','-kernel',a.kernel,'-display','none','-monitor','none','-serial',f'tcp:127.0.0.1:{port},server=on,wait=off,nodelay=on','-qmp',f'unix:{path},server=on,wait=off','-no-reboot','-S','-plugin',f'{a.plugin.resolve()},path={a.plugin.resolve().parent}']
+    cmd=[a.qemu,'-M','classpad,vram=0x0c000000','-kernel',a.kernel,'-display','none','-monitor','none','-serial',(f'tcp:127.0.0.1:{port},server=on,wait=off,nodelay=on' if a.kind=='comm' else f'file:{o / "serial.log"}'),'-qmp',f'unix:{path},server=on,wait=off','-no-reboot','-S','-plugin',f'{a.plugin.resolve()},path={a.plugin.resolve().parent}']
     q=h=None
     with (o/'stderr.log').open('w') as err:
         proc=subprocess.Popen(cmd,stderr=err)
@@ -63,7 +63,10 @@ def main():
                 if path.exists():break
                 if proc.poll() is not None:raise RuntimeError('QEMU startup failed')
                 time.sleep(.05)
-            q=QMP(path);h=socket.create_connection(('127.0.0.1',port),4);h.settimeout(.25);q.call('cont');time.sleep(1)
+            q=QMP(path)
+            if a.kind=='comm':
+                h=socket.create_connection(('127.0.0.1',port),4);h.settimeout(.25)
+            q.call('cont');time.sleep(1)
             if a.kind=='comm':
                 b=b''
                 try:
@@ -79,7 +82,13 @@ def main():
                 time.sleep(6);report['actual']=[q.word(a) for a in (0xfe240040,0xfe280040,0xfe2ffd54)];report['passed']=report['actual']==EXPECTED
                 report['scope']='DSP execution only; output file save not tested'
                 if a.mirror_tool:
-                    subprocess.run([sys.executable,str(a.mirror_tool.resolve()),'--qmp',str(path),'--root',str(o/'fls0'),'--report',str(o/'export.json')],check=True)
+                    deadline=time.monotonic()+15
+                    while 'File_Close committed' not in (o/'serial.log').read_text(errors='replace'):
+                        if time.monotonic()>deadline:raise TimeoutError('SPUtr did not close the output file')
+                        time.sleep(.1)
+                    q.close();q=None
+                    subprocess.run([sys.executable,str(a.mirror_tool.resolve()),'--qmp',str(path),'--root',str(o/'fls0'),'--report',str(o/'export.json')],check=True,timeout=20)
+                    q=QMP(path)
                     report['saved_container']=verify(o/'fls0/spu/out/smoke.container.bin')
                     report['passed']=report['passed'] and report['saved_container']['passed']
                     report['scope']='DSP execution and actual writable fls0 export'
