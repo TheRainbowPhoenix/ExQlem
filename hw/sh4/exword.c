@@ -152,6 +152,8 @@ struct ExwordMachine {
     QEMUTimer *scif_tx_timer;
     uint8_t scif_tx[16];
     unsigned scif_ntx;
+    int64_t scif_tx_deadline;
+    uint64_t scif_dma_tx_bytes;
     bool scif_dma_capture;
     uint16_t scsmr, scscr, scfsr, scfcr, sclsr;
     uint8_t scbrr;
@@ -3037,10 +3039,16 @@ static void scif_dma_kick(ExwordMachine *m)
                     if (ch<4 && rpt>=1 && rpt<=3 && m->dtcr[ch] &&
                         (c&DMA_HIE) && m->dtcr[ch]==m->dtcrb[ch]/2) {
                         m->dchcr[ch]|=DMA_HE;
+                        qemu_log_mask(CPU_LOG_INT, "SCIF DMA%d HE TCR=%u sent=%" PRIu64 " ns=%" PRId64 "\n",
+                            ch,m->dtcr[ch],m->scif_dma_tx_bytes,
+                            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
                         dma_irq(m,ch);
                     }
                     if (!m->dtcr[ch]) {
                         m->dchcr[ch]|=DMA_TE;
+                        qemu_log_mask(CPU_LOG_INT, "SCIF DMA%d TE TCR=0 sent=%" PRIu64 " ns=%" PRId64 "\n",
+                            ch,m->scif_dma_tx_bytes,
+                            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
                         if (ch<4 && rpt>=1 && rpt<=3 && m->dtcrb[ch]) {
                             if (rpt==1 || rpt==3) m->dsar[ch]=m->dsarb[ch];
                             if (rpt==1 || rpt==2) m->ddar[ch]=m->ddarb[ch];
@@ -3052,8 +3060,13 @@ static void scif_dma_kick(ExwordMachine *m)
             }
         }
         if (m->scif_ntx && !timer_pending(m->scif_tx_timer)) {
-            timer_mod(m->scif_tx_timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+
-                MIN(m->scif_ntx,8u)*scif_byte_ns(m));
+            /* Advance the original deadline rather than accumulating host
+             * timer-dispatch latency on every FIFO batch. Reset the phase
+             * only when there was a genuine empty-FIFO gap. */
+            if (!m->scif_tx_deadline)
+                m->scif_tx_deadline=qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            m->scif_tx_deadline+=MIN(m->scif_ntx,8u)*scif_byte_ns(m);
+            timer_mod(m->scif_tx_timer,m->scif_tx_deadline);
         }
     }
     scif_refresh(m);
@@ -3062,14 +3075,19 @@ static void scif_dma_kick(ExwordMachine *m)
 static void scif_tx_cb(void *opaque)
 {
     ExwordMachine *m=opaque;
-    if (!(m->scscr&0x20) || (m->scfcr&4)) return;
+    if (!(m->scscr&0x20) || (m->scfcr&4)) {
+        m->scif_tx_deadline=0;
+        return;
+    }
     unsigned n=MIN(m->scif_ntx,8u);
     CharBackend *out=m->scif_dma_capture?&m->scif_dma_chr:&m->scif_chr;
     if (n && qemu_chr_fe_backend_connected(out))
         qemu_chr_fe_write_all(out,m->scif_tx,n);
+    m->scif_dma_tx_bytes+=n;
     m->scif_ntx-=n;
     memmove(m->scif_tx,m->scif_tx+n,m->scif_ntx);
     scif_dma_kick(m);
+    if (!m->scif_ntx) m->scif_tx_deadline=0;
 }
 
 static int scif_can_read(void *opaque)
@@ -3134,7 +3152,7 @@ static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         break;
     case 0x18:
         m->scfcr = v & 0x7ff;
-        if (v & 4) { m->scif_ntx=0; timer_del(m->scif_tx_timer); }
+        if (v & 4) { m->scif_ntx=0; m->scif_tx_deadline=0; timer_del(m->scif_tx_timer); }
         if (v & 2) {                            /* RFRST */
             m->scif_nrx = 0;
         }
@@ -3142,7 +3160,10 @@ static void scif_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case 0x24: m->sclsr &= v; break;
     default: return;
     }
-    if (!(m->scscr&0x20)) timer_del(m->scif_tx_timer);
+    if (!(m->scscr&0x20)) {
+        timer_del(m->scif_tx_timer);
+        m->scif_tx_deadline=0;
+    }
     scif_dma_kick(m);
 }
 
@@ -3731,6 +3752,8 @@ static void exword_reset(void *opaque)
 
     if (m->scif_tx_timer) timer_del(m->scif_tx_timer);
     m->scif_ntx=0;
+    m->scif_tx_deadline=0;
+    m->scif_dma_tx_bytes=0;
     memset(m->dchcr,0,sizeof(m->dchcr));
     memset(m->dmars,0,sizeof(m->dmars));
     m->dmaor=0;
