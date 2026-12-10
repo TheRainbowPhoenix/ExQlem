@@ -37,14 +37,16 @@ typedef struct {
     uint64_t rem, requested;
 } Worker;
 static Worker w[2];
-static uint32_t be(const unsigned char *p, unsigned n)
+/* Physical memory access is confined to the SH4 callback thread. */
+
+static uint32_t read_big_endian(const unsigned char *p, unsigned n)
 {
     uint32_t x = 0;
     while (n--)
         x = x << 8 | *p++;
     return x;
 }
-static bool read_phys(uint32_t a, unsigned n)
+static bool read_physical_buffer(uint32_t a, unsigned n)
 {
     if (qemu_plugin_read_memory_hwaddr(a, buf, n) == QEMU_PLUGIN_HWADDR_OPERATION_OK)
         return true;
@@ -52,11 +54,11 @@ static bool read_phys(uint32_t a, unsigned n)
     failed = true;
     return false;
 }
-static uint32_t get(uint32_t a, unsigned n)
+static uint32_t read_physical_word(uint32_t a, unsigned n)
 {
-    return read_phys(a, n) ? be(buf->data, n) : 0;
+    return read_physical_buffer(a, n) ? read_big_endian(buf->data, n) : 0;
 }
-static void put(uint32_t a, unsigned n, uint32_t v)
+static void write_physical_word(uint32_t a, unsigned n, uint32_t v)
 {
     unsigned char b[4];
     for (unsigned j = 0; j < n; j++)
@@ -68,7 +70,7 @@ static void put(uint32_t a, unsigned n, uint32_t v)
         failed = true;
     }
 }
-static unsigned io_valid(unsigned a)
+static unsigned is_mapped_io(unsigned a)
 {
     return a == 0xff00 || a == 0xff01 || a == 0xff02 || a == 0xff04 || a == 0xff05 || a == 0xff06 ||
            (a >= 0xff09 && a <= 0xff0b) || (a >= 0xff10 && a <= 0xff17) ||
@@ -76,11 +78,13 @@ static unsigned io_valid(unsigned a)
            (a >= 0xff46 && a <= 0xff5d) || (a >= 0xff80 && a <= 0xff96 && ((a - 0xff80) % 8) < 7) ||
            (a >= 0xffa0 && a <= 0xffa9 && ((a - 0xffa0) % 4) < 2);
 }
-static uint32_t ioaddr(unsigned i, unsigned a)
+static uint32_t host_io_address(unsigned i, unsigned a)
 {
     return GLOBAL + (a < 0xff40 ? 0 : i * 0x100000) + 4 * (a - 0xff00);
 }
-static void *worker(void *opaque)
+/* Each worker owns its core during a grant; it never calls QEMU. */
+
+static void *worker_main(void *opaque)
 {
     Worker *p = opaque;
     pthread_mutex_lock(&p->lock);
@@ -102,7 +106,7 @@ static void *worker(void *opaque)
     pthread_mutex_unlock(&p->lock);
     return NULL;
 }
-static void submit(unsigned i, unsigned n)
+static void submit_grant(unsigned i, unsigned n)
 {
     Worker *p = &w[i];
     pthread_mutex_lock(&p->lock);
@@ -111,7 +115,7 @@ static void submit(unsigned i, unsigned n)
     pthread_cond_signal(&p->wake);
     pthread_mutex_unlock(&p->lock);
 }
-static void wait_worker(unsigned i)
+static void wait_for_grant(unsigned i)
 {
     Worker *p = &w[i];
     pthread_mutex_lock(&p->lock);
@@ -120,7 +124,9 @@ static void wait_worker(unsigned i)
     pthread_mutex_unlock(&p->lock);
 }
 #define S(k) spu_stat(d, k)
-static void record(unsigned i)
+/* Core lifetime, reset and snapshot of guest PRAM/XRAM/YRAM. */
+
+static void log_core_stats(unsigned i)
 {
     Core *d = w[i].core;
     if (!d)
@@ -141,9 +147,9 @@ static void record(unsigned i)
             ", 'yreads': %" PRIu64 ", 'bus_latency': %" PRIu64 "}\n",
             S(SPU_FETCHES), S(SPU_X_READS), S(SPU_Y_READS), S(SPU_LATENCY));
 }
-static void reset(unsigned i)
+static void reset_core(unsigned i)
 {
-    record(i);
+    log_core_stats(i);
     if (w[i].core) {
         if (i == fsi_core)
             for (unsigned j = 0; j < 2; j++)
@@ -174,7 +180,7 @@ static void reset(unsigned i)
     w[i].core = NULL;
     w[i].rem = w[i].requested = 0;
 }
-static void start(unsigned i)
+static void start_core(unsigned i)
 {
     if (!global_reset || rst[i] || hold[i] || w[i].core)
         return;
@@ -196,13 +202,13 @@ static void start(unsigned i)
     uint32_t base = 0xfe200000 + i * 0x100000;
     unsigned pc = 0;
     for (unsigned r = 0; r < 3; r++) {
-        if (!read_phys(base + offsets[r], sizes[r])) {
+        if (!read_physical_buffer(base + offsets[r], sizes[r])) {
             free(p);
             spu_free(d);
             return;
         }
         for (unsigned j = 0; j < sizes[r] / 4; j++)
-            p[j] = be(buf->data + 4 * j, 4) >> (r ? 8 : 0);
+            p[j] = read_big_endian(buf->data + 4 * j, 4) >> (r ? 8 : 0);
         if (!r) {
             pc = p[0] & 65535;
             if (spu_program(d, p, sizes[r] / 4)) {
@@ -216,8 +222,8 @@ static void start(unsigned i)
     }
     free(p);
     for (unsigned a = 0xff00; a <= 0xffa9; a++)
-        if (io_valid(a))
-            spu_set(d, SPU_IO, a, get(ioaddr(i, a), 4) >> (a == 0xff0a ? 8 : 0));
+        if (is_mapped_io(a))
+            spu_set(d, SPU_IO, a, read_physical_word(host_io_address(i, a), 4) >> (a == 0xff0a ? 8 : 0));
     spu_bus_latency(d, latency);
     if (vector_start)
         spu_start_pc(d, pc);
@@ -238,7 +244,9 @@ static void start(unsigned i)
     w[i].core = d;
     fprintf(stderr, "SPU: DSP%u started pure-c PC=%04x\n", i, vector_start ? pc : 0);
 }
-static void rate(uint64_t *cpu, uint64_t *spu)
+/* Clock estimate and cycle grants: this is not virtual-time scheduling. */
+
+static void calculate_clock_rates(uint64_t *cpu, uint64_t *spu)
 {
     unsigned fll = cpg[0x50 / 4], frq = cpg[0], clk = cpg[0x3c / 4], mul = fll & 0x7ff;
     if (((fll >> 14) & 3) == 1)
@@ -248,7 +256,9 @@ static void rate(uint64_t *cpu, uint64_t *spu)
     uint64_t source[] = {mul && frq ? pll / 2 : pll, pll2, 0, 0};
     *spu = cpg[0x38 / 4] & 0x200 ? 0 : source[(clk >> 7) & 3] / ((clk & 63) + 1);
 }
-static void flush(unsigned i)
+/* All workers are stopped before applying ordered effects to guest memory. */
+
+static void flush_core_effects(unsigned i)
 {
     Core *d = w[i].core;
     const Effect *es = spu_effects(d);
@@ -259,10 +269,10 @@ static void flush(unsigned i)
         if (e->sp == SPU_X || e->sp == SPU_Y) {
             unsigned r = e->sp + 1;
             if (a < sizes[r] / 4)
-                put(base + offsets[r] + a * 4, 4, v << 8);
+                write_physical_word(base + offsets[r] + a * 4, 4, v << 8);
         } else if (e->sp == SPU_IO) {
-            if (io_valid(a))
-                put(ioaddr(i, a), 4, v << (a == 0xff0a ? 8 : 0));
+            if (is_mapped_io(a))
+                write_physical_word(host_io_address(i, a), 4, v << (a == 0xff0a ? 8 : 0));
         } else if (e->sp == SPU_FSI_TX) {
             if (i == fsi_core && a < 2 && fsi_raw[a]) {
                 unsigned char b[3] = {v >> 16, v >> 8, v};
@@ -282,15 +292,15 @@ static void flush(unsigned i)
                     fsi_captured_silent[a]++;
             }
         } else if (e->sp == SPU_BT_WRITE)
-            put(a, e->aux, v);
+            write_physical_word(a, e->aux, v);
         else if (e->sp == SPU_BT_READ) {
-            spu_read_done(d, get(a, e->aux), v);
+            spu_read_done(d, read_physical_word(a, e->aux), v);
             for (unsigned r = 0xff5a; r <= 0xff5c; r++)
-                put(ioaddr(i, r), 4, spu_get(d, SPU_IO, r));
+                write_physical_word(host_io_address(i, r), 4, spu_get(d, SPU_IO, r));
         }
     }
 }
-static bool runnable(unsigned i)
+static bool core_can_run(unsigned i)
 {
     Core *d = w[i].core;
     if (!d || hold[i] || rst[i] || spu_stat(d, SPU_ERROR))
@@ -300,10 +310,10 @@ static bool runnable(unsigned i)
             (mailbox_irq || (i == fsi_core && (fsi_dac[0] || fsi_dac[1])))) ||
            (i == fsi_core && (fsi_started[0] || fsi_started[1]));
 }
-static void tick(uint64_t n)
+static void grant_dsp_cycles(uint64_t n)
 {
     uint64_t cpu, spu;
-    rate(&cpu, &spu);
+    calculate_clock_rates(&cpu, &spu);
     if (cpu != old_cpu || spu != old_spu) {
         fprintf(stderr, "SPU: clock CPU=%" PRIu64 " SPU=%" PRIu64 "\n", cpu, spu);
         old_cpu = cpu;
@@ -313,7 +323,7 @@ static void tick(uint64_t n)
         return;
     uint64_t left[2] = {0, 0};
     for (unsigned i = 0; i < 2; i++)
-        if (runnable(i)) {
+        if (core_can_run(i)) {
             uint64_t t = n * spu + w[i].rem;
             left[i] = t / cpu;
             w[i].rem = t % cpu;
@@ -329,14 +339,14 @@ static void tick(uint64_t n)
         for (unsigned i = 0; i < 2; i++)
             if (left[i]) {
                 jobs[i] = left[i] > worker_quantum ? worker_quantum : left[i];
-                submit(i, jobs[i]);
+                submit_grant(i, jobs[i]);
             }
         for (unsigned i = 0; i < 2; i++)
             if (jobs[i])
-                wait_worker(i); /* All DSP workers stopped before applying memory effects. */
+                wait_for_grant(i); /* All DSP workers stopped before applying memory effects. */
         for (unsigned i = 0; i < 2; i++)
             if (jobs[i]) {
-                flush(i);
+                flush_core_effects(i);
                 Core *d = w[i].core;
                 if (i == fsi_core)
                     for (unsigned j = 0; j < 2; j++)
@@ -351,16 +361,18 @@ static void tick(uint64_t n)
                                 fflush(fsi_dac[j]);
                             }
                         }
-                left[i] = runnable(i) ? left[i] - jobs[i] + spu_stat(d, SPU_UNSERVED) : 0;
+                left[i] = core_can_run(i) ? left[i] - jobs[i] + spu_stat(d, SPU_UNSERVED) : 0;
             }
     }
 }
-static void store(uint32_t a, unsigned n, unsigned v)
+/* Observe SH4 stores and synchronize core RAM and reset/control latches. */
+
+static void observe_host_store(uint32_t a, unsigned n, unsigned v)
 {
     if (n != 4) {
         if (a >= 0xfe200000 && (a & 0xfffff) < 0x90000) {
             a &= ~3u;
-            v = get(a, 4);
+            v = read_physical_word(a, 4);
         } else
             return;
     }
@@ -378,10 +390,10 @@ static void store(uint32_t a, unsigned n, unsigned v)
             global_reset = v & 1;
             if (!global_reset)
                 for (unsigned j = 0; j < 2; j++) {
-                    reset(j);
+                    reset_core(j);
                     rst[j] = hold[j] = 1;
-                    put(ioaddr(j, 0xff40), 4, 1);
-                    put(ioaddr(j, 0xff41), 4, 1);
+                    write_physical_word(host_io_address(j, 0xff40), 4, 1);
+                    write_physical_word(host_io_address(j, 0xff41), 4, 1);
                 }
         }
         for (unsigned j = 0; j < 2; j++)
@@ -394,15 +406,15 @@ static void store(uint32_t a, unsigned n, unsigned v)
         if (r == 0) {
             rst[i] = v & 1;
             if (rst[i])
-                reset(i);
+                reset_core(i);
             else
-                start(i);
+                start_core(i);
         } else if (r == 4) {
             hold[i] = v & 1;
             if (hold[i])
-                reset(i);
+                reset_core(i);
             else
-                start(i);
+                start_core(i);
         } else if (d)
             spu_set(d, SPU_IO, 0xff40 + r / 4, v);
         return;
@@ -418,7 +430,9 @@ static void store(uint32_t a, unsigned n, unsigned v)
                 return;
             }
 }
-static void tb_cb(unsigned cpu, void *opaque)
+/* QEMU TCG instrumentation and plugin lifecycle. */
+
+static void on_tb_execution(unsigned cpu, void *opaque)
 {
     (void)cpu;
     if (failed)
@@ -427,10 +441,10 @@ static void tb_cb(unsigned cpu, void *opaque)
     if (ticks >= quantum) {
         uint64_t n = ticks;
         ticks = 0;
-        tick(n);
+        grant_dsp_cycles(n);
     }
 }
-static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void *opaque)
+static void on_memory_store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void *opaque)
 {
     (void)cpu;
     (void)opaque;
@@ -445,9 +459,9 @@ static void mem_cb(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void
     if (n > 4)
         return;
     qemu_plugin_mem_value v = qemu_plugin_mem_get_value(info);
-    store(a, n, n == 1 ? v.data.u8 : n == 2 ? v.data.u16 : v.data.u32);
+    observe_host_store(a, n, n == 1 ? v.data.u8 : n == 2 ? v.data.u16 : v.data.u32);
 }
-static void trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
+static void instrument_tb(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
 {
     (void)id;
     size_t n = qemu_plugin_tb_n_insns(tb);
@@ -456,7 +470,7 @@ static void trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         qemu_plugin_register_vcpu_mem_cb(qemu_plugin_tb_get_insn(tb, i), mem_cb,
                                          QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_W, NULL);
 }
-static void close_cb(qemu_plugin_id_t id, void *opaque)
+static void shutdown_plugin(qemu_plugin_id_t id, void *opaque)
 {
     (void)id;
     (void)opaque;
@@ -466,7 +480,7 @@ static void close_cb(qemu_plugin_id_t id, void *opaque)
         pthread_cond_signal(&w[i].wake);
         pthread_mutex_unlock(&w[i].lock);
         pthread_join(w[i].thread, NULL);
-        reset(i);
+        reset_core(i);
         pthread_cond_destroy(&w[i].wake);
         pthread_cond_destroy(&w[i].done);
         pthread_mutex_destroy(&w[i].lock);
@@ -480,7 +494,7 @@ static void close_cb(qemu_plugin_id_t id, void *opaque)
     g_byte_array_unref(buf);
     g_byte_array_unref(write_buf);
 }
-static uint64_t envnum(const char *n, uint64_t def)
+static uint64_t read_env_number(const char *n, uint64_t def)
 {
     const char *p = getenv(n);
     if (!p)
@@ -510,20 +524,20 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         fprintf(stderr, "SPU: this plugin is pure C; use separate reference plugin\n");
         return -1;
     }
-    quantum = envnum("SPU_TB_QUANTUM", 8192);
-    worker_quantum = envnum("SPU_NATIVE_QUANTUM", 32768);
-    latency = envnum("SPU_BUS_CYCLES", 2);
-    cpu_default = envnum("SPU_CPU_HZ", 58982400);
-    pll_default = envnum("SPU_PLL1_HZ", 117964800);
-    pll2 = envnum("SPU_PLL2_HZ", 0);
+    quantum = read_env_number("SPU_TB_QUANTUM", 8192);
+    worker_quantum = read_env_number("SPU_NATIVE_QUANTUM", 32768);
+    latency = read_env_number("SPU_BUS_CYCLES", 2);
+    cpu_default = read_env_number("SPU_CPU_HZ", 58982400);
+    pll_default = read_env_number("SPU_PLL1_HZ", 117964800);
+    pll2 = read_env_number("SPU_PLL2_HZ", 0);
     if (!quantum || quantum > 65536 || !worker_quantum || worker_quantum > 65536 || !latency ||
         latency > 65536 || !cpu_default)
         return -1;
-    fsi_core = envnum("SPU_FSI_CORE", 1);
-    fsi_capacity = envnum("SPU_FSI_CAPACITY", 256);
-    fsi_period = envnum("SPU_FSI_PERIOD", 0);
-    fsi_base = envnum("SPU_FSI_BASE", 0);
-    fsi_channels = envnum("SPU_FSI_CHANNELS", 1);
+    fsi_core = read_env_number("SPU_FSI_CORE", 1);
+    fsi_capacity = read_env_number("SPU_FSI_CAPACITY", 256);
+    fsi_period = read_env_number("SPU_FSI_PERIOD", 0);
+    fsi_base = read_env_number("SPU_FSI_BASE", 0);
+    fsi_channels = read_env_number("SPU_FSI_CHANNELS", 1);
     if (!fsi_channels || fsi_channels > 8 || fsi_capacity % fsi_channels || fsi_core > 1 ||
         !fsi_capacity || fsi_capacity > 511 || fsi_base > 0xfec0 || (fsi_base & 15))
         return -1;
@@ -536,13 +550,13 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
             return -1;
         }
     }
-    fsi_rate = envnum("SPU_FSI_RATE", 8000);
-    fsi_hz = envnum("SPU_FSI_CLOCK_HZ", 29491200);
-    fsi_threshold = envnum("SPU_FSI_THRESHOLD", 32);
-    fsi_bit = envnum("SPU_FSI_IRQ_BIT", 0);
-    fsi_vector = envnum("SPU_FSI_IRQ_VECTOR", 4);
-    fsi_limit = envnum("SPU_FSI_CAPTURE_FRAMES", 0);
-    mailbox_irq = envnum("SPU_MAILBOX_IRQ", 0);
+    fsi_rate = read_env_number("SPU_FSI_RATE", 8000);
+    fsi_hz = read_env_number("SPU_FSI_CLOCK_HZ", 29491200);
+    fsi_threshold = read_env_number("SPU_FSI_THRESHOLD", 32);
+    fsi_bit = read_env_number("SPU_FSI_IRQ_BIT", 0);
+    fsi_vector = read_env_number("SPU_FSI_IRQ_VECTOR", 4);
+    fsi_limit = read_env_number("SPU_FSI_CAPTURE_FRAMES", 0);
+    mailbox_irq = read_env_number("SPU_MAILBOX_IRQ", 0);
     if (!fsi_rate || fsi_hz < fsi_rate || fsi_bit >= 24 || !fsi_vector || fsi_vector > 7)
         return -1;
     for (unsigned j = 0; j < 2; j++) {

@@ -62,23 +62,28 @@ typedef struct {
     unsigned target;
 } Branch;
 struct SpuCore {
+    /* Canonical 24-bit register cells and local Harvard memory spaces. */
     uint32_t c[64], x[NX], y[NY], io[65536];
     CompactInsn prog[NP];
     unsigned pc, steps;
     int64_t cursor, squash, slot, last_cycle, last_due;
     unsigned last_word;
+    /* Active and delayed hardware-loop entries, plus delayed branch targets. */
     Loop loops[4], issued[4];
     int nl, ni;
     Branch br[4];
     int nb;
+    /* MAC products from the previous issue cycle, not yet committed. */
     Products prod;
     uint32_t xlatch, uf_addr, uf_val, uf_step;
     int uf_valid;
     int stopped, error;
     unsigned fault_word, fault_pc;
+    /* In-flight bus-through transaction and scheduling credit. */
     unsigned pending, width, addr, val, ctrl, latency, transfers, offset, credit;
     int64_t bus_due;
     uint64_t unserved;
+    /* Ordered effects consumed at a grant boundary by the owning host. */
     unsigned ne;
     Effect e[MAXE];
     uint64_t executed, cycles, granted, reads[3], writes[3];
@@ -90,15 +95,17 @@ struct SpuCore {
     uint64_t irq_entries;
     uint64_t opcode_counts[256];
 };
-static unsigned canon(unsigned c)
+/* Register aliases, normalization and staged register writes. */
+
+static unsigned canonical_cell(unsigned c)
 {
     return c < 4 ? 56 + c : c;
 }
-static uint32_t rd(const Core *d, unsigned c)
+static uint32_t read_cell(const Core *d, unsigned c)
 {
-    return c < 64 ? d->c[canon(c)] : 0;
+    return c < 64 ? d->c[canonical_cell(c)] : 0;
 }
-static int64_t sx(uint64_t x, unsigned n)
+static int64_t sign_extend(uint64_t x, unsigned n)
 {
     uint64_t m = UINT64_C(1) << (n - 1);
     return (int64_t)((x & (2 * m - 1)) ^ m) - (int64_t)m;
@@ -121,14 +128,14 @@ static const uint32_t cell_sign[64] = {
     0x0,      0x0,      0x0,      0x0,      0x0,      0x0,      0x0,      0x0,
     0x0,      0x0,      0x0,      0x0,      0x0,      0x0,      0x0,      0x0,
     0x800000, 0x800000, 0x800000, 0x800000, 0x80,     0x80,     0x80,     0x80};
-static uint32_t norm(unsigned c, uint32_t v)
+static uint32_t normalize_cell(unsigned c, uint32_t v)
 {
     uint32_t sign = cell_sign[c];
     return (((v & cell_mask[c]) ^ sign) - sign) & M24;
 }
-static void set(Writes *w, unsigned c, uint32_t v)
+static void queue_cell_write(Writes *w, unsigned c, uint32_t v)
 {
-    c = canon(c);
+    c = canonical_cell(c);
     if (c >= 44 && c < 48) {
         for (c = 44; c < 48; c++) {
             w->mask |= UINT64_C(1) << c;
@@ -137,43 +144,43 @@ static void set(Writes *w, unsigned c, uint32_t v)
         return;
     }
     w->mask |= UINT64_C(1) << c;
-    w->v[c] = norm(c, v);
+    w->v[c] = normalize_cell(c, v);
 }
-static void load(Writes *w, unsigned c, uint32_t v, int acc)
+static void queue_move_load(Writes *w, unsigned c, uint32_t v, int acc)
 {
     if (acc && (c < 4 || (c >= 56 && c < 60))) {
         unsigned k = c & 3;
-        set(w, 56 + k, v);
-        set(w, 52 + k, 0);
-        set(w, 60 + k, v & 0x800000 ? M24 : 0);
+        queue_cell_write(w, 56 + k, v);
+        queue_cell_write(w, 52 + k, 0);
+        queue_cell_write(w, 60 + k, v & 0x800000 ? M24 : 0);
     } else
-        set(w, c, v);
+        queue_cell_write(w, c, v);
 }
-static int64_t aval(const Core *d, unsigned k)
+static int64_t read_accumulator(const Core *d, unsigned k)
 {
     if (k < 4)
-        return sx(((uint64_t)(rd(d, 60 + k) & 255) << 48) | ((uint64_t)rd(d, 56 + k) << 24) |
-                      rd(d, 52 + k),
+        return sign_extend(((uint64_t)(read_cell(d, 60 + k) & 255) << 48) | ((uint64_t)read_cell(d, 56 + k) << 24) |
+                      read_cell(d, 52 + k),
                   56);
-    return sx(rd(d, k), 24) * INT64_C(16777216);
+    return sign_extend(read_cell(d, k), 24) * INT64_C(16777216);
 }
-static void result(Writes *w, unsigned k, __int128 val)
+static void queue_accumulator_result(Writes *w, unsigned k, __int128 val)
 {
     uint64_t v = (uint64_t)val;
     if (k < 4) {
         w->mask |= (UINT64_C(0x111) << (52 + k));
         w->v[52 + k] = v & M24;
         w->v[56 + k] = (v >> 24) & M24;
-        w->v[60 + k] = (uint32_t)sx(v >> 48, 8) & M24;
+        w->v[60 + k] = (uint32_t)sign_extend(v >> 48, 8) & M24;
     } else
-        set(w, k, v >> 24);
+        queue_cell_write(w, k, v >> 24);
 }
-static uint32_t port(const Core *d, unsigned c)
+static uint32_t read_move_port(const Core *d, unsigned c)
 {
     if (c >= 4)
-        return rd(d, c);
-    int64_t x = aval(d, c), h = x >> 24;
-    uint32_t l = x & M24, f = rd(d, 50);
+        return read_cell(d, c);
+    int64_t x = read_accumulator(d, c), h = x >> 24;
+    uint32_t l = x & M24, f = read_cell(d, 50);
     int up = 0;
     switch (f & 3) {
     case 1:
@@ -186,7 +193,7 @@ static uint32_t port(const Core *d, unsigned c)
         up = l > 0x800000 || (l == 0x800000 && h >= 0);
         break;
     }
-    h = sx(h + up, 32);
+    h = sign_extend(h + up, 32);
     if (f & 0x800) {
         if (h > 0x7fffff)
             h = 0x7fffff;
@@ -195,20 +202,20 @@ static uint32_t port(const Core *d, unsigned c)
     }
     return h & M24;
 }
-static uint64_t lng(const Core *d, unsigned k)
+static uint64_t read_long_accumulator(const Core *d, unsigned k)
 {
-    uint32_t hi = rd(d, 56 + k), lo = rd(d, 52 + k), ext = rd(d, 60 + k) & 255;
-    if ((rd(d, 50) & 0x800) && ext != (hi & 0x800000 ? 255 : 0))
+    uint32_t hi = read_cell(d, 56 + k), lo = read_cell(d, 52 + k), ext = read_cell(d, 60 + k) & 255;
+    if ((read_cell(d, 50) & 0x800) && ext != (hi & 0x800000 ? 255 : 0))
         return ext & 128 ? UINT64_C(0x800000000000) : UINT64_C(0x7fffffffffff);
     return ((uint64_t)hi << 24) | lo;
 }
-static void loadlong(Writes *w, unsigned k, uint64_t v)
+static void queue_long_accumulator(Writes *w, unsigned k, uint64_t v)
 {
-    set(w, 56 + k, v >> 24);
-    set(w, 52 + k, v);
-    set(w, 60 + k, (v >> 47) & 1 ? M24 : 0);
+    queue_cell_write(w, 56 + k, v >> 24);
+    queue_cell_write(w, 52 + k, v);
+    queue_cell_write(w, 60 + k, (v >> 47) & 1 ? M24 : 0);
 }
-static void commit_one(Core *d, const Writes *w, uint64_t m)
+static void commit_write_mask(Core *d, const Writes *w, uint64_t m)
 {
     while (m) {
         unsigned c = __builtin_ctzll(m);
@@ -216,11 +223,12 @@ static void commit_one(Core *d, const Writes *w, uint64_t m)
         d->c[c] = w->v[c];
     }
 }
-static void commit(Core *d, const Writes *a, const Writes *b)
+/* Commit after operand reads. Colliding writes merge except for the flag cell. */
+static void commit_parallel_writes(Core *d, const Writes *a, const Writes *b)
 {
     if (!(a->mask & b->mask)) {
-        commit_one(d, a, a->mask);
-        commit_one(d, b, b->mask);
+        commit_write_mask(d, a, a->mask);
+        commit_write_mask(d, b, b->mask);
         return;
     }
     uint64_t m = a->mask | b->mask;
@@ -230,21 +238,23 @@ static void commit(Core *d, const Writes *a, const Writes *b)
         m &= m - 1;
         uint32_t v = (b->mask & bit) ? b->v[c] : a->v[c];
         if (c != 50 && (a->mask & b->mask & bit))
-            v = norm(c, v | a->v[c]);
+            v = normalize_cell(c, v | a->v[c]);
         d->c[c] = v;
     }
 }
-static void fail(Core *d, int e)
+/* Faults stop execution; effects are ordered and timestamped for the host. */
+
+static void fault_core(Core *d, int e)
 {
     d->error = e;
     d->stopped = 3;
     d->fault_pc = d->pc;
     d->fault_word = d->pc < NP ? d->prog[d->pc].word : 0;
 }
-static void effect(Core *d, unsigned sp, unsigned a, unsigned v, unsigned aux)
+static void emit_effect(Core *d, unsigned sp, unsigned a, unsigned v, unsigned aux)
 {
     if (d->ne == MAXE) {
-        fail(d, 1);
+        fault_core(d, 1);
         return;
     }
     d->e[d->ne++] = (Effect){sp, a, v, aux, (uint64_t)(d->cursor + d->offset)};
@@ -253,7 +263,7 @@ static void effect(Core *d, unsigned sp, unsigned a, unsigned v, unsigned aux)
  * offsets 01/02/09 and 11/12/19 from a firmware-supplied base.
  * Do NOT use ff00 as base: those are SPU system registers on ClassPad.
  * Default test base zero; hardware mapping is not established. */
-static void irq_raise(Core *d, unsigned bit, unsigned vector)
+static void raise_irq(Core *d, unsigned bit, unsigned vector)
 {
     if (bit < 24 && vector >= 1 && vector <= 7) {
         d->pending_irq |= 1u << bit;
@@ -261,13 +271,13 @@ static void irq_raise(Core *d, unsigned bit, unsigned vector)
         d->io[0xff4b] = d->io[0xff4c] = d->pending_irq;
     }
 }
-static void fsi_next(FsiTx *f)
+static void schedule_next_frame(FsiTx *f)
 {
     uint64_t p = (uint64_t)f->phase + f->hz;
     f->next += p / f->rate;
     f->phase = p % f->rate;
 }
-static unsigned fsi_pop(FsiTx *f)
+static unsigned pop_fifo_word(FsiTx *f)
 {
     unsigned v = f->fifo[f->head];
     f->head = (f->head + 1) % f->capacity;
@@ -285,13 +295,13 @@ static void fsi_advance(Core *d, unsigned port, uint64_t now)
             return;
         while (now >= f->next) {
             if (d->ne + f->frame_words >= MAXE) {
-                fail(d, 1);
+                fault_core(d, 1);
                 return;
             }
             unsigned before = f->level / f->frame_words;
             int valid = f->level >= f->frame_words;
             for (unsigned k = 0; k < f->frame_words; k++) {
-                unsigned v = valid ? fsi_pop(f) : 0;
+                unsigned v = valid ? pop_fifo_word(f) : 0;
                 d->e[d->ne++] = (Effect){FSI_DAC, port, v, k | (valid ? 0 : 0x100), f->next};
             }
             f->frames++;
@@ -302,10 +312,10 @@ static void fsi_advance(Core *d, unsigned port, uint64_t now)
             }
             if (f->irq_vector && before > f->threshold &&
                 f->level / f->frame_words <= f->threshold) {
-                irq_raise(d, f->irq_bit, f->irq_vector);
+                raise_irq(d, f->irq_bit, f->irq_vector);
                 f->irq_count++;
             }
-            fsi_next(f);
+            schedule_next_frame(f);
         }
         return;
     }
@@ -315,7 +325,7 @@ static void fsi_advance(Core *d, unsigned port, uint64_t now)
     f->next += n * f->period;
     unsigned drain = n > f->level ? f->level : (unsigned)n;
     for (unsigned i = 0; i < drain; i++)
-        fsi_pop(f);
+        pop_fifo_word(f);
     if (n > drain) {
         f->underrun += n - drain;
         d->io[d->fsi_base + 2 + port * 16] |= 1;
@@ -359,7 +369,7 @@ static void io_write(Core *d, unsigned a, unsigned v)
             if (f->clocked) {
                 f->next = now;
                 f->phase = 0;
-                fsi_next(f);
+                schedule_next_frame(f);
             }
         }
         if ((off & 15) == 9) {
@@ -371,13 +381,15 @@ static void io_write(Core *d, unsigned a, unsigned v)
                 f->tail = (f->tail + 1) % f->capacity;
                 f->level++;
                 f->accepted++;
-                effect(d, FSI_TX, port, v, 0);
+                emit_effect(d, FSI_TX, port, v, 0);
             }
         }
     }
     d->io[a] = v;
 }
-static uint32_t mem(Core *d, unsigned sp, unsigned a)
+/* X/Y/IO addressing and memory-side effects. */
+
+static uint32_t read_memory(Core *d, unsigned sp, unsigned a)
 {
     a &= 65535;
     d->reads[sp]++;
@@ -389,7 +401,7 @@ static uint32_t mem(Core *d, unsigned sp, unsigned a)
         return d->uf_valid && d->uf_addr == a && d->steps - d->uf_step <= 1 ? d->uf_val : d->xlatch;
     return d->xlatch = d->x[a];
 }
-static void store(Core *d, unsigned sp, unsigned a, uint32_t v)
+static void write_memory(Core *d, unsigned sp, unsigned a, uint32_t v)
 {
     a &= 65535;
     v &= M24;
@@ -415,7 +427,7 @@ static void store(Core *d, unsigned sp, unsigned a, uint32_t v)
             unsigned width = sz < 3 ? 4 >> sz : 0;
             if (d->pending || !width || (dir != 1 && dir != 16) || addr % width ||
                 addr < 0x0c000000 || addr > 0x0d000000 - width) {
-                fail(d, 2);
+                fault_core(d, 2);
                 return;
             }
             d->pending = dir;
@@ -428,9 +440,11 @@ static void store(Core *d, unsigned sp, unsigned a, uint32_t v)
         if (d->irq_routing && (a == 0xff4b || a == 0xff4c))
             v = d->pending_irq;
     }
-    effect(d, sp, a, v, 0);
+    emit_effect(d, sp, a, v, 0);
 }
-static unsigned rev16(unsigned v)
+/* Address generators and parallel move micro-operations. */
+
+static unsigned reverse_bits16(unsigned v)
 {
     unsigned r = 0;
     for (int i = 0; i < 16; i++) {
@@ -439,20 +453,20 @@ static unsigned rev16(unsigned v)
     }
     return r;
 }
-static unsigned upd(const Core *d, unsigned ptr, int mode)
+static unsigned updated_pointer(const Core *d, unsigned ptr, int mode)
 {
-    unsigned p = rd(d, ptr) & 65535;
+    unsigned p = read_cell(d, ptr) & 65535;
     if (mode >= -2 && mode <= 2)
         return (p + mode) & 65535;
-    unsigned off = rd(d, ptr + ((ptr < 16) ? 8 : 4)) & 65535;
+    unsigned off = read_cell(d, ptr + ((ptr < 16) ? 8 : 4)) & 65535;
     if (mode == 3)
         return (p + off) & 65535;
     if (mode == 4)
         return (p - off) & 65535;
-    unsigned mr = rd(d, ptr + (ptr < 16 ? 24 : 16));
+    unsigned mr = read_cell(d, ptr + (ptr < 16 ? 24 : 16));
     if (!(mr & 0x4000))
-        return rev16(rev16(p) + rev16(off));
-    int s = (int)sx(off, 16), r = (int)p + s, m = mr & 0x3fff;
+        return reverse_bits16(reverse_bits16(p) + reverse_bits16(off));
+    int s = (int)sign_extend(off, 16), r = (int)p + s, m = mr & 0x3fff;
     if (m) {
         unsigned mask = 0;
         while (mask < (unsigned)(m - 1))
@@ -468,7 +482,7 @@ static unsigned upd(const Core *d, unsigned ptr, int mode)
 }
 /* Moves read the pre-word cells. For dual halves, both reads precede
  * either write, with the silicon register-pair collision rule. */
-static void move(Core *d, const CompactMove *m, Writes *w)
+static void execute_moves(Core *d, const CompactMove *m, Writes *w)
 {
     if (m[0].op == NOP && m[1].op == NOP)
         return;
@@ -481,15 +495,15 @@ static void move(Core *d, const CompactMove *m, Writes *w)
         if (t->op == NOP)
             continue;
         if (t->ptr >= 0) {
-            addr[j] = (rd(d, t->ptr) + t->imm) & 65535;
+            addr[j] = (read_cell(d, t->ptr) + t->imm) & 65535;
             update[j] = t->upd != 99;
             if (update[j])
-                nv[j] = upd(d, t->ptr, t->upd);
+                nv[j] = updated_pointer(d, t->ptr, t->upd);
         }
         switch (t->op) {
         case LD:
         case XP_LD:
-            values[j] = mem(d, t->sp, addr[j]);
+            values[j] = read_memory(d, t->sp, addr[j]);
             dest[j] = t->reg;
             if (t->op == XP_LD && t->reg == t->ptr) {
                 if (t->upd)
@@ -499,78 +513,80 @@ static void move(Core *d, const CompactMove *m, Writes *w)
             break;
         case MOV:
             dest[j] = t->reg;
-            values[j] = port(d, t->src);
+            values[j] = read_move_port(d, t->src);
             break;
         case IMM:
             dest[j] = t->reg;
             values[j] = t->imm;
             break;
         case ST:
-            values[j] = port(d, t->reg);
+            values[j] = read_move_port(d, t->reg);
             break;
         case LONG_LD: {
-            uint64_t hi = mem(d, Y, addr[j]);
-            loadlong(w, t->reg, (hi << 24) | mem(d, X, addr[j]));
+            uint64_t hi = read_memory(d, Y, addr[j]);
+            queue_long_accumulator(w, t->reg, (hi << 24) | read_memory(d, X, addr[j]));
             break;
         }
         case LONG_ST: {
-            uint64_t v = lng(d, t->reg);
-            store(d, Y, addr[j], v >> 24);
-            store(d, X, addr[j], v);
+            uint64_t v = read_long_accumulator(d, t->reg);
+            write_memory(d, Y, addr[j], v >> 24);
+            write_memory(d, X, addr[j], v);
             break;
         }
         case LEA:
-            set(w, t->reg, (rd(d, t->src) + t->imm + (t->sp >= 0 ? rd(d, t->sp) : 0)) & 65535);
+            queue_cell_write(w, t->reg, (read_cell(d, t->src) + t->imm + (t->sp >= 0 ? read_cell(d, t->sp) : 0)) & 65535);
             break;
         case CLR:
         case UPDATE:
             break;
         case ACCMOV:
-            loadlong(w, t->reg, lng(d, t->src));
+            queue_long_accumulator(w, t->reg, read_long_accumulator(d, t->src));
             break;
         case ACCIMM:
-            loadlong(w, t->reg, (uint64_t)(int64_t)t->imm);
+            queue_long_accumulator(w, t->reg, (uint64_t)(int64_t)t->imm);
             break;
         default:
-            fail(d, 3);
+            fault_core(d, 3);
             return;
         }
     }
     if (dest[0] >= 0 && dest[1] >= 0 && (dest[0] >> 1) == (dest[1] >> 1)) {
         unsigned c = dest[0] | dest[1];
-        load(w, c, values[(c & 2) ? 0 : 1], 1);
+        queue_move_load(w, c, values[(c & 2) ? 0 : 1], 1);
     } else
         for (int j = 0; j < 2; j++)
             if (dest[j] >= 0)
-                load(w, dest[j], values[j], m[j].acc);
+                queue_move_load(w, dest[j], values[j], m[j].acc);
     for (int j = 0; j < 2; j++) {
         if (m[j].op == ST || m[j].op == CLR)
-            store(d, m[j].sp, addr[j], values[j]);
+            write_memory(d, m[j].sp, addr[j], values[j]);
         if (update[j])
-            set(w, m[j].ptr, nv[j]);
+            queue_cell_write(w, m[j].ptr, nv[j]);
     }
 }
-static int cond(unsigned f, unsigned c)
+/* Condition codes and integer/fixed-point ALU operations. */
+
+static int test_condition(unsigned f, unsigned c)
 {
     int z = (f >> 5) & 1, n = (f >> 4) & 1, v = (f >> 6) & 1, lt = n ^ v;
     int r[] = {0, 1, z, !z, lt, !lt, z | lt, !z && !lt};
     return r[c & 7];
 }
-static unsigned flags_s(int64_t x, int64_t y)
+static unsigned signed_compare_flags(int64_t x, int64_t y)
 {
-    int64_t t = x - y, r = sx(t, 56);
+    int64_t t = x - y, r = sign_extend(t, 56);
     return ((x & M56) >= (y & M56)) | ((r < 0) << 1) | ((r == 0) << 2) | ((t != r) << 3);
 }
-static unsigned flags_u(int64_t x, int64_t y)
+static unsigned unsigned_compare_flags(int64_t x, int64_t y)
 {
     uint64_t a = x & M48, b = y & M48;
     return (a >= b) | ((a < b) << 1) | ((a == b) << 2);
 }
-static int alu(Core *d, uint32_t w, Writes *o)
+static int execute_alu(Core *d, uint32_t w, Writes *o)
 {
     unsigned op = w >> 24, k = (w >> 21) & 7, s = (w >> 18) & 7, b = (w >> 15) & 7;
-    int64_t x = aval(d, s), y = aval(d, b), i = sx(b, 3), h = i * INT64_C(16777216);
-    unsigned cnt = rd(d, b) & 63, f = rd(d, 50);
+    int64_t x = read_accumulator(d, s), y = read_accumulator(d, b), i = sign_extend(b, 3), h = i * INT64_C(16777216);
+    unsigned cnt = read_cell(d, b) & 63, f = read_cell(d, 50);
     __int128 r = 0;
     int wrap48 = 0;
     switch (op) {
@@ -586,7 +602,7 @@ static int alu(Core *d, uint32_t w, Writes *o)
     case 0xa2:
     case 0xa3:
         y = op < 0x90 ? i : op < 0xa0 ? h : y;
-        set(o, 50, (f & ~0x7f8u) | ((op & 1 ? flags_u(x, y) : flags_s(x, y)) << 3));
+        queue_cell_write(o, 50, (f & ~0x7f8u) | ((op & 1 ? unsigned_compare_flags(x, y) : signed_compare_flags(x, y)) << 3));
         return 0;
     case 0x84:
     case 0x85:
@@ -599,10 +615,10 @@ static int alu(Core *d, uint32_t w, Writes *o)
         r = i;
         break;
     case 0x8b:
-        r = sx(w >> 15, 6);
+        r = sign_extend(w >> 15, 6);
         break;
     case 0x9b:
-        r = sx(w >> 15, 6) * INT64_C(16777216);
+        r = sign_extend(w >> 15, 6) * INT64_C(16777216);
         break;
     case 0x9c:
     case 0x9d:
@@ -683,10 +699,10 @@ static int alu(Core *d, uint32_t w, Writes *o)
         wrap48 = 1;
         break;
     case 0xae:
-        r = sx(x + y, 56) >> 1;
+        r = sign_extend(x + y, 56) >> 1;
         break;
     case 0xaf:
-        r = sx(x - y, 56) >> 1;
+        r = sign_extend(x - y, 56) >> 1;
         break;
     case 0xb0:
     case 0xb1:
@@ -696,10 +712,10 @@ static int alu(Core *d, uint32_t w, Writes *o)
     case 0xb4: {
         int64_t x2 = 2 * x, dv = y & M48, t = (f & 16) ? x2 + dv : x2 - dv;
         uint64_t u = (uint64_t)x2 & ((UINT64_C(1) << 57) - 1);
-        int64_t t56 = sx(t, 56);
+        int64_t t56 = sign_extend(t, 56);
         unsigned neg = t56 < 0,
                  cy = (f & 16) ? (unsigned)((u + dv) >> 57) : (unsigned)(u >= (uint64_t)dv);
-        set(o, 50,
+        queue_cell_write(o, 50,
             (f & ~0x7f8u) | ((cy | (neg << 1) | ((t56 == 0) << 2) | ((t != t56) << 3)) << 3));
         r = k < 4 ? t56 | !neg : t56;
         break;
@@ -726,49 +742,49 @@ static int alu(Core *d, uint32_t w, Writes *o)
     case 0xbd:
     case 0xbe:
     case 0xbf:
-        if (!cond(f, s)) {
+        if (!test_condition(f, s)) {
             if (k < 4) {
-                set(o, 52 + k, rd(d, 52 + k));
-                set(o, 56 + k, rd(d, 56 + k));
-                set(o, 60 + k, rd(d, 60 + k));
+                queue_cell_write(o, 52 + k, read_cell(d, 52 + k));
+                queue_cell_write(o, 56 + k, read_cell(d, 56 + k));
+                queue_cell_write(o, 60 + k, read_cell(d, 60 + k));
             } else
-                set(o, k, rd(d, k));
+                queue_cell_write(o, k, read_cell(d, k));
             return 0;
         }
-        r = op == 0xbc ? aval(d, k) - y : op == 0xbd ? y : op == 0xbe ? aval(d, k) + y : -y;
+        r = op == 0xbc ? read_accumulator(d, k) - y : op == 0xbd ? y : op == 0xbe ? read_accumulator(d, k) + y : -y;
         break;
     default:
         return -1;
     }
     if (wrap48)
-        r = sx((uint64_t)r, 48);
-    result(o, k, r);
+        r = sign_extend((uint64_t)r, 48);
+    queue_accumulator_result(o, k, r);
     return 0;
 }
 /* MAC decode: all C/D/E/F rows; products are latched before the move.
  * E and F share the same ALU-path encoding. D8 has two independent products. */
 #define BIT(w, k) (((w) >> (k)) & 1u)
-static int64_t mul(const Core *d, unsigned i, unsigned j, unsigned kind)
+static int64_t multiply_operands(const Core *d, unsigned i, unsigned j, unsigned kind)
 {
     if (kind == 1)
-        return 2 * sx(rd(d, i), 24) * (int64_t)rd(d, j);
+        return 2 * sign_extend(read_cell(d, i), 24) * (int64_t)read_cell(d, j);
     if (kind == 2)
-        return sx(2 * (uint64_t)rd(d, i) * rd(d, j), 49);
-    return 2 * sx(rd(d, i), 24) * sx(rd(d, j), 24);
+        return sign_extend(2 * (uint64_t)read_cell(d, i) * read_cell(d, j), 49);
+    return 2 * sign_extend(read_cell(d, i), 24) * sign_extend(read_cell(d, j), 24);
 }
-static void addprod(Products *p, unsigned t, unsigned rst, unsigned sub, int64_t v, int steal)
+static void append_product(Products *p, unsigned t, unsigned rst, unsigned sub, int64_t v, int steal)
 {
     p->p[p->n++] = (Product){(int)t, (int)rst, steal, (int)sub, sub ? -v : v};
 }
-static Products products(const Core *d, uint32_t w)
+static Products decode_products(const Core *d, uint32_t w)
 {
     Products p = {0};
     unsigned maj = w >> 24, b27 = BIT(w, 27), cl = (maj >> 4) & 3;
     if (maj < 0xc0)
         return p;
     if (cl == 0 && !b27) {
-        addprod(&p, BIT(w, 21), BIT(w, 23), BIT(w, 22),
-                mul(d, 4 + BIT(w, 25), 4 + 2 * BIT(w, 26) + BIT(w, 24), 0), 1);
+        append_product(&p, BIT(w, 21), BIT(w, 23), BIT(w, 22),
+                multiply_operands(d, 4 + BIT(w, 25), 4 + 2 * BIT(w, 26) + BIT(w, 24), 0), 1);
     } else if (cl == 0) {
         unsigned i, j;
         if (BIT(w, 20)) {
@@ -778,46 +794,46 @@ static Products products(const Core *d, uint32_t w)
             i = 6 + BIT(w, 19);
             j = 6 + BIT(w, 18);
         }
-        addprod(&p, 2 + BIT(w, 15), BIT(w, 17), BIT(w, 16), mul(d, i, j, 0), 0);
+        append_product(&p, 2 + BIT(w, 15), BIT(w, 17), BIT(w, 16), multiply_operands(d, i, j, 0), 0);
     } else if (cl == 1 && !b27) {
         int64_t v;
         if (BIT(w, 25)) {
             unsigned b20 = BIT(w, 20), b21 = BIT(w, 21), y = 4 + 2 * b21 + BIT(w, 24),
                      x = 4 + BIT(w, 23) + 2 * (b20 & (1 - b21)),
                      z = 6 + BIT(w, 22) - 2 * (b20 & b21);
-            v = 2 * sx(sx(rd(d, x), 24) + (BIT(w, 19) ? -1 : 1) * sx(rd(d, z), 24), 24) *
-                sx(rd(d, y), 24);
+            v = 2 * sign_extend(sign_extend(read_cell(d, x), 24) + (BIT(w, 19) ? -1 : 1) * sign_extend(read_cell(d, z), 24), 24) *
+                sign_extend(read_cell(d, y), 24);
         } else
-            v = mul(d, 4 + 2 * BIT(w, 22) + BIT(w, 21), 4 + 2 * BIT(w, 20) + BIT(w, 19),
+            v = multiply_operands(d, 4 + 2 * BIT(w, 22) + BIT(w, 21), 4 + 2 * BIT(w, 20) + BIT(w, 19),
                     BIT(w, 24)   ? 1
                     : BIT(w, 23) ? 2
                                  : 0);
-        addprod(&p, (w >> 15) & 3, BIT(w, 18), BIT(w, 17), v, 1);
+        append_product(&p, (w >> 15) & 3, BIT(w, 18), BIT(w, 17), v, 1);
     } else if (cl == 1) {
         unsigned b23 = BIT(w, 23);
 #if defined(SPU_EXPERIMENT_SSE41)
         if (!BIT(w, 17)) {
             /* Two signed 24x24 products from the same issue packet. */
-            __m128i x = _mm_set_epi32(0, (int)sx(rd(d, 6 + BIT(w, 16)), 24), 0,
-                                      (int)sx(rd(d, 4 + BIT(w, 22)), 24));
-            __m128i y = _mm_set_epi32(0, (int)sx(rd(d, (b23 ? 4 : 6) + BIT(w, 15)), 24), 0,
-                                      (int)sx(rd(d, 4 + 2 * b23 + BIT(w, 21)), 24));
+            __m128i x = _mm_set_epi32(0, (int)sign_extend(read_cell(d, 6 + BIT(w, 16)), 24), 0,
+                                      (int)sign_extend(read_cell(d, 4 + BIT(w, 22)), 24));
+            __m128i y = _mm_set_epi32(0, (int)sign_extend(read_cell(d, (b23 ? 4 : 6) + BIT(w, 15)), 24), 0,
+                                      (int)sign_extend(read_cell(d, 4 + 2 * b23 + BIT(w, 21)), 24));
             __m128i v = _mm_slli_epi64(_mm_mul_epi32(x, y), 1);
-            addprod(&p, BIT(w, 24), BIT(w, 26), BIT(w, 25), (int64_t)_mm_cvtsi128_si64(v), 1);
-            addprod(&p, 2 + BIT(w, 18), BIT(w, 20), BIT(w, 19), (int64_t)_mm_extract_epi64(v, 1),
+            append_product(&p, BIT(w, 24), BIT(w, 26), BIT(w, 25), (int64_t)_mm_cvtsi128_si64(v), 1);
+            append_product(&p, 2 + BIT(w, 18), BIT(w, 20), BIT(w, 19), (int64_t)_mm_extract_epi64(v, 1),
                     0);
         } else
 #else
         if (!BIT(w, 17))
-            addprod(&p, BIT(w, 24), BIT(w, 26), BIT(w, 25),
-                    mul(d, 4 + BIT(w, 22), 4 + 2 * b23 + BIT(w, 21), 0), 1);
+            append_product(&p, BIT(w, 24), BIT(w, 26), BIT(w, 25),
+                    multiply_operands(d, 4 + BIT(w, 22), 4 + 2 * b23 + BIT(w, 21), 0), 1);
 #endif
-            addprod(&p, 2 + BIT(w, 18), BIT(w, 20), BIT(w, 19),
-                    mul(d, 6 + BIT(w, 16), (b23 ? 4 : 6) + BIT(w, 15), 0), 0);
+            append_product(&p, 2 + BIT(w, 18), BIT(w, 20), BIT(w, 19),
+                    multiply_operands(d, 6 + BIT(w, 16), (b23 ? 4 : 6) + BIT(w, 15), 0), 0);
     }
     return p;
 }
-static unsigned terms(uint32_t w, Term t[2])
+static unsigned decode_accumulator_terms(uint32_t w, Term t[2])
 {
     static const unsigned ealu[8][2] = {{0xa0, 0xa1}, {0xa2, 0xa3}, {0xb0, 0xb1}, {0xb2, 0xb3},
                                         {0xa8, 0xa9}, {0xae, 0xaf}, {0xb8, 0xb9}, {0xba, 0xbb}};
@@ -852,38 +868,40 @@ static unsigned terms(uint32_t w, Term t[2])
     }
     return n;
 }
-static void land(Core *d, Writes *w)
+static void land_pending_products(Core *d, Writes *w)
 {
     for (unsigned j = 0; j < d->prod.n; j++) {
         Product p = d->prod.p[j];
-        result(w, p.t, p.p + (p.rst ? 0 : aval(d, p.t)));
+        queue_accumulator_result(w, p.t, p.p + (p.rst ? 0 : read_accumulator(d, p.t)));
     }
 }
-static int cyc(uint32_t w)
+/* Instruction cost, hardware-loop bookkeeping and delayed control flow. */
+
+static int instruction_cycles(uint32_t w)
 {
     return w >> 24 >= 0x40 && w >> 24 < 0x80 ? 2 : 1;
 }
-static void erase_loop(Core *d, int j)
+static void remove_loop(Core *d, int j)
 {
     memmove(d->issued + j, d->issued + j + 1, (--d->ni - j) * sizeof(Loop));
 }
-static Loop *target(Core *d)
+static Loop *current_loop(Core *d)
 {
     return d->nl && (d->loops[d->nl - 1].role || d->loops[d->nl - 1].live) ? &d->loops[d->nl - 1]
                                                                            : NULL;
 }
-static void loads(Core *d)
+static void activate_issued_loops(Core *d)
 {
     for (int j = 0; j < d->ni;) {
         Loop e = d->issued[j];
         if (e.saved && e.arm <= d->cursor) {
-            erase_loop(d, j);
+            remove_loop(d, j);
             for (int k = 0; k < d->nl; k++)
                 d->loops[k].live = 0;
             e.role = 1;
             e.start = e.succ;
             if (d->nl == 4 || e.start < 0) {
-                fail(d, 4);
+                fault_core(d, 4);
                 return;
             }
             d->loops[d->nl++] = e;
@@ -891,7 +909,7 @@ static void loads(Core *d)
             j++;
     }
 }
-static int loop_cycle(Core *d, unsigned pc, int n)
+static int advance_loop_state(Core *d, unsigned pc, int n)
 {
     if (d->ni) {
         for (int j = 0; j < d->ni; j++) {
@@ -899,7 +917,7 @@ static int loop_cycle(Core *d, unsigned pc, int n)
             if (e->succ < 0 && d->cursor <= e->arm - 1 && e->arm - 1 < d->cursor + n)
                 e->succ = pc + 1;
         }
-        loads(d);
+        activate_issued_loops(d);
         for (int j = 0; j < d->ni;) {
             Loop *e = &d->issued[j];
             if (e->push > d->cursor || e->saved) {
@@ -907,13 +925,13 @@ static int loop_cycle(Core *d, unsigned pc, int n)
                 continue;
             }
             e->saved = 1;
-            Loop *t = target(d);
+            Loop *t = current_loop(d);
             int saved = 0;
             for (int k = 0; k < d->nl; k++)
                 saved += !d->loops[k].role;
             int hit = t && t->end == (int)pc;
             if (hit && t->count == 1) {
-                erase_loop(d, j);
+                remove_loop(d, j);
                 if (!saved && t->role) {
                     t->role = 0;
                     return -1;
@@ -921,12 +939,12 @@ static int loop_cycle(Core *d, unsigned pc, int n)
                 continue;
             }
             if (hit && t->role && saved >= 2) {
-                fail(d, 5);
+                fault_core(d, 5);
                 return -1;
             }
             if (t && t->role) {
                 if (saved >= 3) {
-                    erase_loop(d, j);
+                    remove_loop(d, j);
                     continue;
                 }
                 t->role = 0;
@@ -934,9 +952,9 @@ static int loop_cycle(Core *d, unsigned pc, int n)
             }
             j++;
         }
-        loads(d);
+        activate_issued_loops(d);
     }
-    Loop *t = target(d);
+    Loop *t = current_loop(d);
     if (t && t->end == (int)pc) {
         if (t->count > 1) {
             t->count--;
@@ -951,10 +969,10 @@ static int loop_cycle(Core *d, unsigned pc, int n)
     }
     return -1;
 }
-static void issue(Core *d, unsigned end, unsigned count)
+static void issue_loop(Core *d, unsigned end, unsigned count)
 {
     if (d->ni == 4) {
-        fail(d, 6);
+        fault_core(d, 6);
         return;
     }
     d->issued[d->ni++] = (Loop){.end = end,
@@ -964,10 +982,10 @@ static void issue(Core *d, unsigned end, unsigned count)
                                 .push = d->cursor + 2,
                                 .arm = d->cursor + 3};
 }
-static void branch(Core *d, unsigned t, unsigned shadow, int delayed)
+static void schedule_branch(Core *d, unsigned t, unsigned shadow, int delayed)
 {
     if (d->cursor <= d->slot || d->nb == 4) {
-        fail(d, 7);
+        fault_core(d, 7);
         return;
     }
     int64_t due = d->cursor + shadow + 1;
@@ -981,7 +999,7 @@ static void branch(Core *d, unsigned t, unsigned shadow, int delayed)
     } else
         d->squash = d->cursor + shadow;
 }
-static void control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
+static void execute_control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
 {
     unsigned op = w >> 24, b = (w >> 16) & 255, a = w & 65535, c = (b >> 1) & 63;
     if (op >= 0x3c && op <= 0x3f) {
@@ -1002,26 +1020,26 @@ static void control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
     case 0x32:
     case 0x33:
         c = (w >> 20) & 63;
-        load(o, c, norm(c, (uint32_t)sx(w, 20)), c < 4);
+        queue_move_load(o, c, normalize_cell(c, (uint32_t)sign_extend(w, 20)), c < 4);
         return;
     case 0x34:
     case 0x35:
     case 0x36:
         if (op != 0x35)
-            store(d, X, a, sx(b, 8));
+            write_memory(d, X, a, sign_extend(b, 8));
         if (op != 0x34)
-            store(d, Y, a, op == 0x35 ? sx(b, 8) : b & 128 ? M24 : 0);
+            write_memory(d, Y, a, op == 0x35 ? sign_extend(b, 8) : b & 128 ? M24 : 0);
         return;
     case 0x37:
-        store(d, IO, a, sx(b, 8));
+        write_memory(d, IO, a, sign_extend(b, 8));
         return;
     case 0x38:
         if (b & 1)
-            store(d, b & 128 ? Y : X, a, port(d, c));
+            write_memory(d, b & 128 ? Y : X, a, read_move_port(d, c));
         else {
             if (d->uf_valid && d->steps - d->uf_step == 1)
                 d->uf_step = d->steps;
-            load(o, c, mem(d, b & 128 ? Y : X, a), c < 4);
+            queue_move_load(o, c, read_memory(d, b & 128 ? Y : X, a), c < 4);
         }
         return;
     case 0x39: {
@@ -1029,64 +1047,64 @@ static void control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
         if (b & 128) {
             k = (unsigned[]){2, 3, 6, 7}[k];
             if (b & 1)
-                store(d, IO, a, port(d, k));
+                write_memory(d, IO, a, read_move_port(d, k));
             else
-                load(o, k, mem(d, IO, a), k < 4);
+                queue_move_load(o, k, read_memory(d, IO, a), k < 4);
         } else if (b & 1) {
-            uint64_t v = lng(d, k);
-            store(d, Y, a, v >> 24);
-            store(d, X, a, v);
+            uint64_t v = read_long_accumulator(d, k);
+            write_memory(d, Y, a, v >> 24);
+            write_memory(d, X, a, v);
         } else {
-            uint64_t hi = mem(d, Y, a);
-            loadlong(o, k, (hi << 24) | mem(d, X, a));
+            uint64_t hi = read_memory(d, Y, a);
+            queue_long_accumulator(o, k, (hi << 24) | read_memory(d, X, a));
         }
         return;
     }
     case 0x3a:
         if (b & 128) {
             if (w & 0x400000)
-                loadlong(o, (w >> 20) & 3, (uint64_t)sx(w, 20));
+                queue_long_accumulator(o, (w >> 20) & 3, (uint64_t)sign_extend(w, 20));
             else
-                set(o, 8 + ((w >> 19) & 7), rd(d, 8 + ((w >> 16) & 7)) + w);
+                queue_cell_write(o, 8 + ((w >> 19) & 7), read_cell(d, 8 + ((w >> 16) & 7)) + w);
             return;
         }
-        a = (a + rd(d, 47)) & 65535;
+        a = (a + read_cell(d, 47)) & 65535;
         if (b & 1)
-            store(d, X, a, port(d, c));
+            write_memory(d, X, a, read_move_port(d, c));
         else
-            load(o, c, mem(d, X, a), c < 4);
+            queue_move_load(o, c, read_memory(d, X, a), c < 4);
         return;
     case 0x3b:
         if ((b & 0xc0) == 0xc0) {
             d->nl = d->ni = 0;
-            set(o, 49, d->pc);
-            set(o, 51, rd(d, 50));
-            set(o, 50, rd(d, 50) & ~4);
+            queue_cell_write(o, 49, d->pc);
+            queue_cell_write(o, 51, read_cell(d, 50));
+            queue_cell_write(o, 50, read_cell(d, 50) & ~4);
             if (next_fetch >= NP) {
-                fail(d, 8);
+                fault_core(d, 8);
                 return;
             } /* S51: operand is next fetched word, including taken branch target. */
             if (d->cursor == d->slot) {
                 d->slot = d->cursor - 1;
             }
-            branch(d, d->prog[next_fetch].word & 65535, 1, 0);
+            schedule_branch(d, d->prog[next_fetch].word & 65535, 1, 0);
         } else if (b & 128) {
-            set(o, 48, d->pc + 2);
-            branch(d, a, 1, 1);
-        } else if (!(b & 64) || cond(rd(d, 50), b & 7))
-            branch(d, a, b & 64 ? 2 : 1, !(b & 32));
+            queue_cell_write(o, 48, d->pc + 2);
+            schedule_branch(d, a, 1, 1);
+        } else if (!(b & 64) || test_condition(read_cell(d, 50), b & 7))
+            schedule_branch(d, a, b & 64 ? 2 : 1, !(b & 32));
         return;
     case 0x3c:
         if (b >= 0xc0 && b <= 0xc7) {
-            issue(d, a, rd(d, b & 7));
+            issue_loop(d, a, read_cell(d, b & 7));
             return;
         }
         if (b >= 0xc8 && b <= 0xcf) {
-            set(o, 8 + (b & 7), rd(d, 47) + a);
+            queue_cell_write(o, 8 + (b & 7), read_cell(d, 47) + a);
             return;
         }
         if (b == 0xd0) {
-            set(o, 47, rd(d, 47) + a);
+            queue_cell_write(o, 47, read_cell(d, 47) + a);
             return;
         }
         if (b == 0x80) {
@@ -1094,14 +1112,14 @@ static void control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
             return;
         }
         if (b < 0x40) {
-            set(o, 49, d->pc + 1);
-            set(o, 51, rd(d, 50));
-            set(o, 50, rd(d, 50) & ~4);
-            branch(d, a & 7, 1, 0);
+            queue_cell_write(o, 49, d->pc + 1);
+            queue_cell_write(o, 51, read_cell(d, 50));
+            queue_cell_write(o, 50, read_cell(d, 50) & ~4);
+            schedule_branch(d, a & 7, 1, 0);
             return;
         }
         if (b < 0x80) {
-            set(o, 49, a);
+            queue_cell_write(o, 49, a);
             d->stopped = 2;
             return;
         }
@@ -1109,28 +1127,28 @@ static void control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
             unsigned sub = (a >> 8) & 15, nn = a & 255;
             switch (sub) {
             case 0:
-                branch(d, rd(d, 8 + (nn & 7)), 2, 1);
+                schedule_branch(d, read_cell(d, 8 + (nn & 7)), 2, 1);
                 return;
             case 1:
-                if (cond(rd(d, 50), (nn >> 3) & 7))
-                    branch(d, rd(d, 8 + (nn & 7)), 2, 1);
+                if (test_condition(read_cell(d, 50), (nn >> 3) & 7))
+                    schedule_branch(d, read_cell(d, 8 + (nn & 7)), 2, 1);
                 return;
             case 2:
-                set(o, 48, d->pc + (d->pc + 1 < NP && cyc(d->prog[d->pc + 1].word) == 2 ? 2 : 3));
-                branch(d, rd(d, 8 + (nn & 7)), 2, 1);
+                queue_cell_write(o, 48, d->pc + (d->pc + 1 < NP && instruction_cycles(d->prog[d->pc + 1].word) == 2 ? 2 : 3));
+                schedule_branch(d, read_cell(d, 8 + (nn & 7)), 2, 1);
                 return;
             case 3:
-                branch(d, rd(d, 48), 2, 1);
+                schedule_branch(d, read_cell(d, 48), 2, 1);
                 return;
             case 4:
             case 8:
-                set(o, 50, rd(d, 51));
-                branch(d, rd(d, 49), sub == 4 ? 1 : 2, sub == 8);
+                queue_cell_write(o, 50, read_cell(d, 51));
+                schedule_branch(d, read_cell(d, 49), sub == 4 ? 1 : 2, sub == 8);
                 return;
             case 5:
             case 6:
-                set(o, 50,
-                    sub == 5 ? rd(d, 50) | (1u << (nn & 15)) : rd(d, 50) & ~(1u << (nn & 15)));
+                queue_cell_write(o, 50,
+                    sub == 5 ? read_cell(d, 50) | (1u << (nn & 15)) : read_cell(d, 50) & ~(1u << (nn & 15)));
                 return;
             case 7:
                 d->stopped = 1;
@@ -1139,41 +1157,43 @@ static void control(Core *d, uint32_t w, Writes *o, unsigned next_fetch)
                 return;
             }
         }
-        fail(d, 8);
+        fault_core(d, 8);
         return;
     default:
         if (op >= 0x20 && op < 0x30)
-            issue(d, a, (w >> 16) & 4095);
+            issue_loop(d, a, (w >> 16) & 4095);
         else if (op >= 0x20)
-            fail(d, 8);
+            fault_core(d, 8);
     }
 }
 /* Shared pair ports and MAC landing/steal behavior, from the reference
  * _alu_follow / _mac_follow. Writes are separate until final OR commit. */
+/* MAC/ALU overlap and accumulator-port conflicts. */
+
 static unsigned flags_add(int64_t x, int64_t y)
 {
-    int64_t t = x + y, r = sx(t, 56);
+    int64_t t = x + y, r = sign_extend(t, 56);
     return (unsigned)(((x & M56) + (y & M56)) >> 56) | ((r < 0) << 1) | ((r == 0) << 2) |
            ((t != r) << 3);
 }
 static unsigned steal_flags(Core *d, Product p, unsigned tr)
 {
-    int64_t base = p.rst ? 0 : aval(d, tr);
-    return p.sub ? flags_s(base, -p.p) : p.rst ? 5 : flags_add(base, p.p);
+    int64_t base = p.rst ? 0 : read_accumulator(d, tr);
+    return p.sub ? signed_compare_flags(base, -p.p) : p.rst ? 5 : flags_add(base, p.p);
 }
-static int inpair(int a, int t)
+static int same_accumulator_pair(int a, int t)
 {
     return a >= 0 && a < 4 && (a >> 1) == (t >> 1);
 }
-static unsigned pj(unsigned t, unsigned r)
+static unsigned paired_landing_target(unsigned t, unsigned r)
 {
     return (t & 2) | ((t | r) & 1);
 }
-static uint64_t accmask(unsigned k)
+static uint64_t accumulator_write_mask(unsigned k)
 {
     return (UINT64_C(1) << (52 + k)) | (UINT64_C(1) << (56 + k)) | (UINT64_C(1) << (60 + k));
 }
-static void copywrites(Writes *d, const Writes *s, int overwrite)
+static void merge_writes(Writes *d, const Writes *s, int overwrite)
 {
     uint64_t m = overwrite ? s->mask : s->mask & ~d->mask;
     while (m) {
@@ -1187,29 +1207,29 @@ static void redirect_writes(Writes *w, unsigned a, unsigned b)
 {
     if (a == b)
         return;
-    uint64_t m = w->mask & accmask(a);
+    uint64_t m = w->mask & accumulator_write_mask(a);
     for (unsigned c = 52 + a; c <= 60 + a; c += 4)
         if (m & (UINT64_C(1) << c)) {
             uint32_t v = w->v[c];
             w->mask &= ~(UINT64_C(1) << c);
-            set(w, c - a + b, v);
+            queue_cell_write(w, c - a + b, v);
         }
 }
-static int iscmp(unsigned op)
+static int is_compare(unsigned op)
 {
     return op == 0x82 || op == 0x83 || op == 0x92 || op == 0x93 || op == 0xa2 || op == 0xa3;
 }
-static int alu_src(uint32_t w)
+static int alu_source(uint32_t w)
 {
     unsigned op = w >> 24;
     if (op == 0x8b || op == 0x9b || op == 0xbb || op == 0xb8 || op == 0xb9 || op == 0xba)
         return -1;
     return op >= 0xbc ? (w >> 21) & 7 : (w >> 18) & 7;
 }
-static int alu_follow(Core *d, uint32_t w, Writes *o)
+static int execute_alu_with_pending_mac(Core *d, uint32_t w, Writes *o)
 {
     unsigned op = w >> 24, k = (w >> 21) & 7, s = (w >> 18) & 7, ob = (w >> 15) & 7, n = d->prod.n;
-    int sp = alu_src(w), sj = sp, steal = -1;
+    int sp = alu_source(w), sj = sp, steal = -1;
     unsigned tr[2];
     int64_t val[2];
     Writes cells, macc;
@@ -1217,75 +1237,75 @@ static int alu_follow(Core *d, uint32_t w, Writes *o)
     for (unsigned j = 0; j < n; j++) {
         Product p = d->prod.p[j];
         tr[j] = p.t;
-        if (!p.rst && inpair(sp, p.t))
-            tr[j] = sj = pj(p.t, sp);
-        val[j] = p.p + (p.rst ? 0 : aval(d, tr[j]));
+        if (!p.rst && same_accumulator_pair(sp, p.t))
+            tr[j] = sj = paired_landing_target(p.t, sp);
+        val[j] = p.p + (p.rst ? 0 : read_accumulator(d, tr[j]));
         if (p.steal && steal < 0)
             steal = j;
     }
     if (op >= 0xbc) {
-        int64_t x = aval(d, sj), y = aval(d, ob);
-        result(&cells, k,
-               !cond(rd(d, 50), s) ? x
+        int64_t x = read_accumulator(d, sj), y = read_accumulator(d, ob);
+        queue_accumulator_result(&cells, k,
+               !test_condition(read_cell(d, 50), s) ? x
                : op == 0xbc        ? x - y
                : op == 0xbd        ? y
                : op == 0xbe        ? x + y
                                    : -y);
-    } else if (alu(d, sj >= 0 && sj != sp ? (w & ~(7u << 18)) | ((unsigned)sj << 18) : w, &cells))
+    } else if (execute_alu(d, sj >= 0 && sj != sp ? (w & ~(7u << 18)) | ((unsigned)sj << 18) : w, &cells))
         return -1;
-    if (iscmp(op)) {
+    if (is_compare(op)) {
         for (unsigned j = 0; j < n; j++) {
             Product p = d->prod.p[j];
             int64_t v = val[j];
             if (p.steal)
-                set(&cells, 50, (rd(d, 50) & ~0x7f8u) | (steal_flags(d, p, tr[j]) << 3));
-            else if (inpair(k, p.t) && steal >= 0)
+                queue_cell_write(&cells, 50, (read_cell(d, 50) & ~0x7f8u) | (steal_flags(d, p, tr[j]) << 3));
+            else if (same_accumulator_pair(k, p.t) && steal >= 0)
                 v = val[steal];
-            else if (inpair(k, p.t)) {
-                int64_t x = aval(d, sj >= 0 && s == (unsigned)sp ? (unsigned)sj : s),
-                        y = aval(d, sj >= 0 && ob == (unsigned)sp ? (unsigned)sj : ob),
-                        i = sx(ob, 3);
+            else if (same_accumulator_pair(k, p.t)) {
+                int64_t x = read_accumulator(d, sj >= 0 && s == (unsigned)sp ? (unsigned)sj : s),
+                        y = read_accumulator(d, sj >= 0 && ob == (unsigned)sp ? (unsigned)sj : ob),
+                        i = sign_extend(ob, 3);
                 if (op < 0x90)
                     y = i;
                 else if (op < 0xa0)
                     y = i * INT64_C(16777216);
                 v = op & 1 ? (int64_t)(x & M48) - (int64_t)(y & M48) : x - y;
             }
-            result(&macc, p.t, v);
+            queue_accumulator_result(&macc, p.t, v);
         }
     } else {
         if (steal >= 0) {
             if (op == 0xb4)
-                set(&cells, 50,
-                    (rd(d, 50) & ~0x7f8u) | (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
+                queue_cell_write(&cells, 50,
+                    (read_cell(d, 50) & ~0x7f8u) | (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
             if (cells.mask & ~(UINT64_C(1) << 50)) {
                 cells.mask &= UINT64_C(1) << 50;
-                result(&cells, k, val[steal]);
+                queue_accumulator_result(&cells, k, val[steal]);
             }
         }
         for (unsigned j = 0; j < n; j++) {
             Product p = d->prod.p[j];
-            if (k < 4 && inpair(k, p.t) && (cells.mask & accmask(k)))
-                redirect_writes(&cells, k, pj(p.t, k));
+            if (k < 4 && same_accumulator_pair(k, p.t) && (cells.mask & accumulator_write_mask(k)))
+                redirect_writes(&cells, k, paired_landing_target(p.t, k));
             else
-                result(&macc, p.t, val[j]);
+                queue_accumulator_result(&macc, p.t, val[j]);
         }
     }
-    copywrites(&macc, &cells, 1);
+    merge_writes(&macc, &cells, 1);
     o->mask = 0;
-    copywrites(o, &macc, 1);
+    merge_writes(o, &macc, 1);
     return 0;
 }
 static int64_t view_acc(Core *d, unsigned k, const unsigned map[4])
 {
-    return aval(d, k < 4 ? map[k] : k);
+    return read_accumulator(d, k < 4 ? map[k] : k);
 }
 static int term_alu(Core *d, Term t, const unsigned map[4], Writes *out)
 {
     /* Temporarily overlay only the three physical accumulator cells. The
      * worker owns the state and no outside observer reads during a grant. */
     if (map[0] == 0 && map[1] == 1 && map[2] == 2 && map[3] == 3)
-        return alu(d,
+        return execute_alu(d,
                    ((unsigned)t.op << 24) | ((unsigned)t.t << 21) | ((unsigned)t.x << 18) |
                        ((unsigned)t.y << 15),
                    out);
@@ -1296,7 +1316,7 @@ static int term_alu(Core *d, Term t, const unsigned map[4], Writes *out)
     for (unsigned j = 0; j < 4; j++)
         for (unsigned k = 0; k < 3; k++)
             d->c[52 + k * 4 + j] = save[k * 4 + map[j]];
-    int rc = alu(d,
+    int rc = execute_alu(d,
                  ((unsigned)t.op << 24) | ((unsigned)t.t << 21) | ((unsigned)t.x << 18) |
                      ((unsigned)t.y << 15),
                  out);
@@ -1310,7 +1330,7 @@ static int64_t term_value(Core *d, Term t, const unsigned map[4])
     int64_t x = view_acc(d, t.x, map), y = view_acc(d, t.y, map);
     if (t.kind == 0) {
         int64_t v = t.op ? y - x : x + y;
-        return t.half ? sx(v, 56) >> 1 : v;
+        return t.half ? sign_extend(v, 56) >> 1 : v;
     }
     switch (t.op) {
     case 0:
@@ -1318,9 +1338,9 @@ static int64_t term_value(Core *d, Term t, const unsigned map[4])
     case 1:
         return x - y;
     case 2:
-        return sx(x + y, 56) >> 1;
+        return sign_extend(x + y, 56) >> 1;
     default:
-        return sx(x - y, 56) >> 1;
+        return sign_extend(x - y, 56) >> 1;
     }
 }
 static int64_t written_acc(Core *d, const Writes *w, unsigned k)
@@ -1328,17 +1348,17 @@ static int64_t written_acc(Core *d, const Writes *w, unsigned k)
     uint64_t v = 0;
     for (unsigned j = 0; j < 3; j++) {
         unsigned c = 52 + 4 * j + k;
-        uint32_t x = (w->mask & (UINT64_C(1) << c)) ? w->v[c] : rd(d, c);
+        uint32_t x = (w->mask & (UINT64_C(1) << c)) ? w->v[c] : read_cell(d, c);
         if (j == 2)
             x &= 255;
         v |= (uint64_t)x << (24 * j);
     }
-    return sx(v, 56);
+    return sign_extend(v, 56);
 }
-static int mac_follow(Core *d, uint32_t w, Writes *out)
+static int execute_mac_with_pending_products(Core *d, uint32_t w, Writes *out)
 {
     Term ts[2];
-    unsigned nt = terms(w, ts), n = d->prod.n, tr[2], maps[2][4];
+    unsigned nt = decode_accumulator_terms(w, ts), n = d->prod.n, tr[2], maps[2][4];
     int64_t val[2];
     int steal = -1;
     unsigned landed = 0;
@@ -1353,8 +1373,8 @@ static int mac_follow(Core *d, uint32_t w, Writes *out)
         int r = ts[k].kind == 0 ? ts[k].y : ts[k].x;
         for (unsigned j = 0; j < n; j++) {
             Product p = d->prod.p[j];
-            if (!p.rst && inpair(r, p.t)) {
-                unsigned q = pj(p.t, r);
+            if (!p.rst && same_accumulator_pair(r, p.t)) {
+                unsigned q = paired_landing_target(p.t, r);
                 tr[j] = q;
                 maps[k][r] = maps[k][q];
             }
@@ -1362,7 +1382,7 @@ static int mac_follow(Core *d, uint32_t w, Writes *out)
     }
     for (unsigned j = 0; j < n; j++) {
         Product p = d->prod.p[j];
-        val[j] = p.p + (p.rst ? 0 : aval(d, tr[j]));
+        val[j] = p.p + (p.rst ? 0 : read_accumulator(d, tr[j]));
     }
     for (unsigned k = 0; k < nt; k++) {
         Term t = ts[k];
@@ -1372,11 +1392,11 @@ static int mac_follow(Core *d, uint32_t w, Writes *out)
             ov.mask = 0;
             if (term_alu(d, t, maps[k], &ov))
                 return -1;
-            if (!(ov.mask & accmask(t.t))) {
+            if (!(ov.mask & accumulator_write_mask(t.t))) {
                 if (steal >= 0)
-                    set(&ov, 50,
-                        (rd(d, 50) & ~0x7f8u) | (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
-                copywrites(out, &ov, 1);
+                    queue_cell_write(&ov, 50,
+                        (read_cell(d, 50) & ~0x7f8u) | (steal_flags(d, d->prod.p[steal], tr[steal]) << 3));
+                merge_writes(out, &ov, 1);
                 continue;
             }
             v = written_acc(d, &ov, t.t);
@@ -1386,42 +1406,43 @@ static int mac_follow(Core *d, uint32_t w, Writes *out)
             v = val[steal];
         int coll = -1;
         for (unsigned j = 0; j < n; j++)
-            if (inpair(t.t, d->prod.p[j].t)) {
+            if (same_accumulator_pair(t.t, d->prod.p[j].t)) {
                 coll = j;
                 break;
             }
         if (coll >= 0) {
             if (t.kind == 0)
                 v = val[coll];
-            result(out, pj(d->prod.p[coll].t, t.t), v);
+            queue_accumulator_result(out, paired_landing_target(d->prod.p[coll].t, t.t), v);
             landed |= 1u << coll;
         } else
-            result(out, t.t, v);
+            queue_accumulator_result(out, t.t, v);
     }
     for (unsigned j = 0; j < n; j++)
         if (!(landed & (1u << j))) {
             Writes m;
             m.mask = 0;
-            result(&m, d->prod.p[j].t, val[j]);
-            copywrites(out, &m, 0);
+            queue_accumulator_result(&m, d->prod.p[j].t, val[j]);
+            merge_writes(out, &m, 0);
         }
     return 0;
 }
-static int step(Core *d)
+/* Fetch, resolve redirects, read operands, land the previous MAC, then commit. */
+static int execute_instruction(Core *d)
 {
     unsigned pc = d->pc;
     if (pc >= NP) {
-        fail(d, 9);
+        fault_core(d, 9);
         return 0;
     }
     CompactInsn *ins = &d->prog[pc];
     uint32_t w = ins->word;
     unsigned op = w >> 24;
-    int n = cyc(w);
+    int n = instruction_cycles(w);
     d->steps++;
     if (d->trace_opcodes && d->cursor > d->squash)
         d->opcode_counts[op]++;
-    int redir = (d->nl || d->ni) ? loop_cycle(d, pc, n) : -1;
+    int redir = (d->nl || d->ni) ? advance_loop_state(d, pc, n) : -1;
     if (d->stopped)
         return 0;
     unsigned next = redir < 0 ? pc + 1 : (unsigned)redir;
@@ -1434,7 +1455,7 @@ static int step(Core *d)
         d->br[due] = d->br[--d->nb];
         if (redir < 0 || b.due > d->cursor + 1) {
             if (redir >= 0) {
-                fail(d, 10);
+                fault_core(d, 10);
                 return 0;
             }
             next = b.target;
@@ -1460,42 +1481,42 @@ static int step(Core *d)
     a.mask = b.mask = 0;
     Products newp = {0};
     if (d->cursor <= d->squash) {
-        land(d, &a);
-        commit(d, &a, &b);
+        land_pending_products(d, &a);
+        commit_parallel_writes(d, &a, &b);
     } else if (op < 0x40) {
-        land(d, &a);
-        control(d, w, &b, next);
-        commit(d, &a, &b);
+        land_pending_products(d, &a);
+        execute_control(d, w, &b, next);
+        commit_parallel_writes(d, &a, &b);
     } else if (op < 0x80) {
-        land(d, &a);
-        move(d, ins->m, &b);
-        commit(d, &a, &b);
+        land_pending_products(d, &a);
+        execute_moves(d, ins->m, &b);
+        commit_parallel_writes(d, &a, &b);
         a.mask = b.mask = 0;
         d->offset = 1;
-        move(d, ins->opm, &b);
-        commit(d, &a, &b);
+        execute_moves(d, ins->opm, &b);
+        commit_parallel_writes(d, &a, &b);
         d->offset = 0;
     } else if (op == 0xb5) {
-        land(d, &a);
-        move(d, ins->m, &b);
-        commit(d, &a, &b);
+        land_pending_products(d, &a);
+        execute_moves(d, ins->m, &b);
+        commit_parallel_writes(d, &a, &b);
     } else if (op >= 0xc0) {
-        newp = products(d, w);
-        move(d, ins->m, &b);
-        if (mac_follow(d, w, &a)) {
-            fail(d, 12);
+        newp = decode_products(d, w);
+        execute_moves(d, ins->m, &b);
+        if (execute_mac_with_pending_products(d, w, &a)) {
+            fault_core(d, 12);
             return 0;
         }
-        commit(d, &a, &b);
+        commit_parallel_writes(d, &a, &b);
     } else if (op < 0xc0) {
-        move(d, ins->m, &b);
-        if ((d->prod.n ? alu_follow(d, w, &a) : alu(d, w, &a))) {
-            fail(d, 12);
+        execute_moves(d, ins->m, &b);
+        if ((d->prod.n ? execute_alu_with_pending_mac(d, w, &a) : execute_alu(d, w, &a))) {
+            fault_core(d, 12);
             return 0;
         }
-        commit(d, &a, &b);
+        commit_parallel_writes(d, &a, &b);
     } else {
-        fail(d, 12);
+        fault_core(d, 12);
         return 0;
     }
     d->prod = newp;
@@ -1507,19 +1528,19 @@ static int step(Core *d)
 }
 /* Decode the 15-bit move field once when PRAM is written. Tables match
  * spudis/isa.py, including the two data-side ports and shared S cell. */
-static Move mk(int op, int reg, int src, int sp, int ptr, int mode, int imm, int acc)
+static Move make_move(int op, int reg, int src, int sp, int ptr, int mode, int imm, int acc)
 {
     return (Move){op, reg, src, sp, ptr, mode, imm, acc};
 }
-static Move none(void)
+static Move empty_move(void)
 {
-    return mk(NOP, 0, 0, -1, -1, 99, 0, 0);
+    return make_move(NOP, 0, 0, -1, -1, 99, 0, 0);
 }
 static const int upd3[8] = {0, 1, -1, 2, -2, 3, 4, 5}, upd2[4] = {0, 1, 3, 5};
 static const int xp_regs[32] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
                                 56, 57, 58, 59, 52, 53, 54, 55, 24, 25, 26, 27, 60, 61, 62, 63};
 static const int xregs[4] = {0, 1, 4, 5}, yregs[4] = {2, 3, 6, 7};
-static Move half_decode(unsigned h, int y)
+static Move decode_move_half(unsigned h, int y)
 {
     const int *regs = y ? yregs : xregs;
     static const int pairs[2][4][2] = {{{4, 0}, {0, 4}, {6, 0}, {2, 4}},
@@ -1527,75 +1548,75 @@ static Move half_decode(unsigned h, int y)
     if (h >> 5 == 3) {
         if (h & 1) {
             const int *p = pairs[y][(h >> 1) & 3];
-            return mk(MOV, p[0] + ((h >> 4) & 1), p[1] + ((h >> 3) & 1), -1, -1, 99, 0, 1);
+            return make_move(MOV, p[0] + ((h >> 4) & 1), p[1] + ((h >> 3) & 1), -1, -1, 99, 0, 1);
         }
-        return mk(IMM, regs[(h >> 3) & 3], 0, -1, -1, 99, sx(h >> 1, 2), 1);
+        return make_move(IMM, regs[(h >> 3) & 3], 0, -1, -1, 99, sign_extend(h >> 1, 2), 1);
     }
-    return mk(h >> 6 ? ST : LD, regs[(h >> 4) & 3], 0, y ? Y : X, (y ? 24 : 8) + ((h >> 2) & 3),
+    return make_move(h >> 6 ? ST : LD, regs[(h >> 4) & 3], 0, y ? Y : X, (y ? 24 : 8) + ((h >> 2) & 3),
               upd2[h & 3], 0, 1);
 }
 void spu_decode_move(unsigned m, Move out[2])
 {
     m &= 0x7fff;
-    out[0] = out[1] = none();
+    out[0] = out[1] = empty_move();
     if (m < 0x4000) {
-        out[0] = half_decode(m >> 7, 0);
-        out[1] = half_decode(m & 127, 1);
+        out[0] = decode_move_half(m >> 7, 0);
+        out[1] = decode_move_half(m & 127, 1);
         return;
     }
     unsigned top = (m >> 12) & 3, k;
-    Move v = none();
+    Move v = empty_move();
     if (top == 0)
-        v = mk(m & 64 ? ST : XP_LD, xp_regs[(m >> 7) & 31], 0, X, 8 + ((m >> 3) & 7), upd3[m & 7],
+        v = make_move(m & 64 ? ST : XP_LD, xp_regs[(m >> 7) & 31], 0, X, 8 + ((m >> 3) & 7), upd3[m & 7],
                0, !(m & 0x800));
     else if (top == 1) {
         k = (m >> 7) & 31;
         k = k < 16 ? k : 48 + (k - 16);
-        v = mk(m & 64 ? ST : LD, k, 0, X, 47, 99, (int)(m & 63) - 64, k < 4);
+        v = make_move(m & 64 ? ST : LD, k, 0, X, 47, 99, (int)(m & 63) - 64, k < 4);
     } else if (top == 2) {
         k = (m >> 6) & 63;
-        v = mk(MOV, k, m & 63, -1, -1, 99, 0, k < 4);
+        v = make_move(MOV, k, m & 63, -1, -1, 99, 0, k < 4);
     } else {
         unsigned sub = (m >> 9) & 7;
         if (sub == 0)
-            v = mk(m & 64 ? LONG_ST : LONG_LD, (m >> 7) & 3, 0, -1, 8 + ((m >> 3) & 7), upd3[m & 7],
+            v = make_move(m & 64 ? LONG_ST : LONG_LD, (m >> 7) & 3, 0, -1, 8 + ((m >> 3) & 7), upd3[m & 7],
                    0, 0);
         else if (sub == 1)
-            v = mk(m & 32 ? ST : LD, yregs[(m >> 6) & 3], 0, m & 256 ? IO : Y, 24 + ((m >> 3) & 3),
+            v = make_move(m & 32 ? ST : LD, yregs[(m >> 6) & 3], 0, m & 256 ? IO : Y, 24 + ((m >> 3) & 3),
                    upd3[m & 7], 0, 1);
         else if (sub == 2)
-            v = mk(LEA, 8 + ((m >> 6) & 7), 47, -1, -1, 99, (int)(m & 63) - 64, 0);
+            v = make_move(LEA, 8 + ((m >> 6) & 7), 47, -1, -1, 99, (int)(m & 63) - 64, 0);
         else if (sub == 3)
-            v = mk(LEA, 8 + ((m >> 6) & 7), 8 + ((m >> 3) & 7), 16 + (m & 7), -1, 99, 0, 0);
+            v = make_move(LEA, 8 + ((m >> 6) & 7), 8 + ((m >> 3) & 7), 16 + (m & 7), -1, 99, 0, 0);
         else if (sub == 4)
-            v = mk(LEA, 8 + ((m >> 6) & 7), 8 + ((m >> 3) & 7), -1, -1, 99, sx(m, 3), 0);
+            v = make_move(LEA, 8 + ((m >> 6) & 7), 8 + ((m >> 3) & 7), -1, -1, 99, sign_extend(m, 3), 0);
         else if (m < 0x7d00) {
             k = ((m >> 5) & 63) - 16;
             if (k >= 20)
-                v = mk(ACCIMM, k - 20, 0, -1, -1, 99, sx(m, 5), 0);
+                v = make_move(ACCIMM, k - 20, 0, -1, -1, 99, sign_extend(m, 5), 0);
             else {
                 k = k < 8 ? k : k < 16 ? 16 + k - 8 : 28 + k - 16;
-                v = mk(IMM, k, 0, -1, -1, 99, sx(m, 5), k < 4);
+                v = make_move(IMM, k, 0, -1, -1, 99, sign_extend(m, 5), k < 4);
             }
         } else if (m < 0x7d80)
-            v = mk(LEA, 47, 47, -1, -1, 99, sx(m, 7), 0);
+            v = make_move(LEA, 47, 47, -1, -1, 99, sign_extend(m, 7), 0);
         else if (m < 0x7e00)
-            v = mk(LEA, 24 + ((m >> 5) & 3), 24 + ((m >> 3) & 3), -1, -1, 99, sx(m, 3), 0);
+            v = make_move(LEA, 24 + ((m >> 5) & 3), 24 + ((m >> 3) & 3), -1, -1, 99, sign_extend(m, 3), 0);
         else {
             unsigned mm = m & 255;
             if (mm < 0x40)
-                v = mk(LEA, 24 + ((mm >> 4) & 3), 24 + ((mm >> 2) & 3), 28 + (mm & 3), -1, 99, 0,
+                v = make_move(LEA, 24 + ((mm >> 4) & 3), 24 + ((mm >> 2) & 3), 28 + (mm & 3), -1, 99, 0,
                        0);
             else if (mm < 0x80)
-                v = mk(CLR, 0, 0, X, 8 + ((mm >> 3) & 7), upd3[mm & 7], 0, 0);
+                v = make_move(CLR, 0, 0, X, 8 + ((mm >> 3) & 7), upd3[mm & 7], 0, 0);
             else {
                 mm &= 0x9f;
                 if (mm < 0x90)
-                    v = mk(ACCMOV, (mm >> 2) & 3, mm & 3, -1, -1, 99, 0, 0);
+                    v = make_move(ACCMOV, (mm >> 2) & 3, mm & 3, -1, -1, 99, 0, 0);
                 else if (mm < 0x98)
-                    v = mk(UPDATE, 0, 0, -1, 8 + (mm & 7), 4, 0, 0);
+                    v = make_move(UPDATE, 0, 0, -1, 8 + (mm & 7), 4, 0, 0);
                 else if (mm < 0x9c)
-                    v = mk(UPDATE, 0, 0, -1, 24 + (mm & 3), 4, 0, 0);
+                    v = make_move(UPDATE, 0, 0, -1, 24 + (mm & 3), 4, 0, 0);
             }
         }
     }
@@ -1604,12 +1625,14 @@ void spu_decode_move(unsigned m, Move out[2])
 void spu_decode(uint32_t w, Insn *out)
 {
     out->word = w;
-    out->m[0] = out->m[1] = out->opm[0] = out->opm[1] = none();
+    out->m[0] = out->m[1] = out->opm[0] = out->opm[1] = empty_move();
     if (w >> 24 >= 0x40)
         spu_decode_move(w & 0x7fff, out->m);
     if (w >> 24 >= 0x40 && w >> 24 < 0x80)
         spu_decode_move((w >> 15) & 0x7fff, out->opm);
 }
+/* Public core lifecycle, program upload and architectural state access. */
+
 Core *spu_new(void)
 {
     Core *d = calloc(1, sizeof(Core));
@@ -1681,7 +1704,7 @@ void spu_set(Core *d, unsigned sp, unsigned a, unsigned v)
         if (d->irq_routing && a == 0xff4b) {
             for (unsigned bit = 0; bit < 24; bit++)
                 if ((v & (1u << bit)) && d->irq_vectors[bit])
-                    irq_raise(d, bit, d->irq_vectors[bit]);
+                    raise_irq(d, bit, d->irq_vectors[bit]);
         } else if (d->irq_routing && a == 0xff4c) {
             d->pending_irq &= v;
             d->io[0xff4b] = d->io[0xff4c] = d->pending_irq;
@@ -1707,15 +1730,15 @@ uint32_t spu_get(Core *d, unsigned sp, unsigned a)
 }
 uint32_t spu_cell(Core *d, unsigned c)
 {
-    return c < 64 ? rd(d, c) : 0;
+    return c < 64 ? read_cell(d, c) : 0;
 }
 void spu_setcell(Core *d, unsigned c, unsigned v)
 {
     if (c < 64) {
         Writes w, z;
         w.mask = z.mask = 0;
-        set(&w, c, v);
-        commit(d, &w, &z);
+        queue_cell_write(&w, c, v);
+        commit_parallel_writes(d, &w, &z);
     }
 }
 void spu_read_done(Core *d, unsigned val, unsigned ctrl)
@@ -1772,28 +1795,28 @@ unsigned spu_run(Core *d, unsigned budget)
             used += delta;
             d->cycles += delta;
             if (!delta) {
-                fail(d, 1);
+                fault_core(d, 1);
                 break;
             }
             continue;
         }
         if (d->pending && d->bus_due <= d->cursor) {
             if (d->pending == 1) {
-                effect(d, BT_READ, d->addr, d->ctrl, d->width);
+                emit_effect(d, BT_READ, d->addr, d->ctrl, d->width);
                 break;
             }
             unsigned mask = d->width == 4 ? UINT32_MAX : (1u << (8 * d->width)) - 1;
-            effect(d, BT_WRITE, d->addr, d->val & mask, d->width);
+            emit_effect(d, BT_WRITE, d->addr, d->val & mask, d->width);
             d->pending = 0;
             d->io[0xff5c] = d->ctrl & ~16;
-            effect(d, IO, 0xff5c, d->io[0xff5c], 0);
+            emit_effect(d, IO, 0xff5c, d->io[0xff5c], 0);
             d->transfers++;
         }
-        if (d->pc < NP && (unsigned)cyc(d->prog[d->pc].word) > available - used) {
+        if (d->pc < NP && (unsigned)instruction_cycles(d->prog[d->pc].word) > available - used) {
             d->credit = available - used;
             break;
         }
-        int n = step(d);
+        int n = execute_instruction(d);
         if (!n) {
             if (d->stopped && (d->fsi[0].enabled || d->fsi[1].enabled || d->irq_routing))
                 continue;
@@ -1822,6 +1845,8 @@ unsigned spu_run(Core *d, unsigned budget)
             fsi_advance(d, j, d->cursor);
     return d->ne;
 }
+/* External configuration of experimental FSI clocks and interrupt routes. */
+
 int spu_fsi_map(Core *d, unsigned base)
 {
     if (base > 0xfec0 || (base & 15))
@@ -1853,7 +1878,7 @@ unsigned spu_fsi_drain(Core *d, unsigned port, unsigned words)
     FsiTx *f = &d->fsi[port];
     unsigned n = words > f->level ? f->level : words;
     for (unsigned i = 0; i < n; i++)
-        fsi_pop(f);
+        pop_fifo_word(f);
     return n;
 }
 uint64_t spu_fsi_stat(Core *d, unsigned port, unsigned stat)
@@ -1903,7 +1928,7 @@ int spu_fsi_enable(Core *d, unsigned port, int enable)
     if (enable && !f->enabled) {
         f->next = d->cursor;
         f->phase = 0;
-        fsi_next(f);
+        schedule_next_frame(f);
     }
     f->enabled = !!enable;
     return 0;
@@ -1944,7 +1969,7 @@ int spu_irq_wake(Core *d, unsigned vector)
 {
     if (!vector || vector > 7)
         return -1;
-    if (d->stopped != 2 || !(rd(d, 50) & 4))
+    if (d->stopped != 2 || !(read_cell(d, 50) & 4))
         return 0;
     if (d->pc >= NP || d->prod.n || d->nb || d->ni || d->nl || d->pending || d->credit)
         return -1;
@@ -1954,7 +1979,7 @@ int spu_irq_wake(Core *d, unsigned vector)
         return -1;
     unsigned resume = sub < 0x80 ? (word & 65535) : d->pc + 1;
     d->c[49] = resume & 65535;
-    d->c[51] = rd(d, 50);
+    d->c[51] = read_cell(d, 50);
     d->c[50] &= ~4u;
     d->pc = vector;
     d->stopped = 0;
