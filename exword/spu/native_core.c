@@ -25,6 +25,7 @@ typedef struct {
     uint64_t accepted, drained, overflow, underrun, next;
     uint32_t fifo[511];
     unsigned head, tail, clocked, threshold, irq_bit, irq_vector, enabled;
+    unsigned register_irq;
     uint32_t hz, rate, phase;
     uint64_t frames, irq_count, silent;
 } FsiTx;
@@ -312,7 +313,10 @@ static void fsi_advance(Core *d, unsigned port, uint64_t now)
             }
             if (f->irq_vector && before > f->threshold &&
                 f->level / f->frame_words <= f->threshold) {
-                raise_irq(d, f->irq_bit, f->irq_vector);
+                if (f->register_irq)
+                    d->io[d->fsi_base + 0x80] |= 1u << (port * 8);
+                else
+                    raise_irq(d, f->irq_bit, f->irq_vector);
                 f->irq_count++;
             }
             schedule_next_frame(f);
@@ -355,6 +359,13 @@ static void io_write(Core *d, unsigned a, unsigned v)
 
     unsigned off = a - d->fsi_base, port = (off >> 4) & 1;
     FsiTx *f = &d->fsi[port];
+    if ((d->fsi[0].register_irq || d->fsi[1].register_irq) && off >= 0x80 && off <= 0x82) {
+        if (off == 0x80)
+            d->io[a] &= v & 0x1111u;
+        else
+            d->io[a] = v & 0x1111u;
+        return;
+    }
     if (f->capacity && (off == 1 || off == 17 || off == 2 || off == 18 || off == 9 || off == 25)) {
         uint64_t now = (uint64_t)(d->cursor + d->offset);
         fsi_advance(d, port, now);
@@ -1737,6 +1748,9 @@ void spu_set(Core *d, unsigned sp, unsigned a, unsigned v)
         } else if (d->irq_routing && a == 0xff4c) {
             d->pending_irq &= v;
             d->io[0xff4b] = d->io[0xff4c] = d->pending_irq;
+        } else if ((d->fsi[0].register_irq || d->fsi[1].register_irq) &&
+                   a >= d->fsi_base + 0x80 && a <= d->fsi_base + 0x82) {
+            io_write(d, a, v);
         } else
             d->io[a] = v & M24;
     }
@@ -1802,6 +1816,18 @@ unsigned spu_run(Core *d, unsigned budget)
         for (unsigned j = 0; j < 2; j++)
             if (d->fsi[j].clocked)
                 fsi_advance(d, j, d->cursor);
+        if (d->stopped == 2) {
+            unsigned base = d->fsi_base + 0x80;
+            uint32_t ready = d->io[base] & d->io[base + 1] & d->io[base + 2];
+            for (unsigned j = 0; j < 2; j++) {
+                FsiTx *f = &d->fsi[j];
+                if (f->register_irq && (ready & (1u << (j * 8))) &&
+                    spu_irq_wake(d, f->irq_vector) == 1) {
+                    d->irq_entries++;
+                    break;
+                }
+            }
+        }
         if (d->stopped == 2 && d->irq_routing) {
             uint32_t ready = d->pending_irq & ~d->io[0xff49] & ~d->io[0xff4a];
             if (ready) {
@@ -1980,6 +2006,18 @@ int spu_fsi_irq(Core *d, unsigned port, unsigned threshold, unsigned bit, unsign
     f->threshold = threshold;
     f->irq_bit = bit;
     f->irq_vector = vector;
+    return 0;
+}
+/* Stock FSI interrupt status and enable registers are separate from IESETD. */
+int spu_fsi_register_irq(Core *d, unsigned port, unsigned threshold, unsigned vector)
+{
+    if (port > 1 || !d->fsi[port].clocked || !vector || vector > 7 ||
+        threshold >= d->fsi[port].capacity / d->fsi[port].frame_words)
+        return -1;
+    FsiTx *f = &d->fsi[port];
+    f->threshold = threshold;
+    f->irq_vector = vector;
+    f->register_irq = 1;
     return 0;
 }
 uint64_t spu_irq_entries(Core *d)

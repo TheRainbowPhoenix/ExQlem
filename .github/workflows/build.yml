@@ -49,7 +49,8 @@ jobs:
             zlib1g-dev
 
       - name: Check SPU2 C formatting
-        run: make -C exword/spu format-check
+        run: |
+          make -C exword/spu format-check || { make -C exword/spu format; git diff -- exword/spu; exit 1; }
 
       - name: Restore Linux compiler cache
         id: linux-cache
@@ -555,6 +556,9 @@ jobs:
       - name: SPU2 core regression (packaged Linux library)
         run: |
           python3 exword/spu/tests/run_core_tests.py --library artifacts/exqlem/bin/native_core.so --out build/spu-tests
+      - name: SPU2 clocked FSI to QEMU WAV (Linux)
+        run: |
+          python3 exword/spu/tests/test_qemu_fsi.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --plugin artifacts/exqlem/bin/spu_plugin.so --out build/spu-tests/fsi-wav
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -605,6 +609,12 @@ jobs:
         shell: pwsh
         run: |
           python exword/spu/tests/run_core_tests.py --library artifacts/exqlem/ExQlem-windows-x86_64/bin/native_core.dll --out build/spu-tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: SPU2 clocked FSI to QEMU WAV (Windows)
+        shell: pwsh
+        run: |
+          $bin = 'artifacts/exqlem/ExQlem-windows-x86_64/bin'
+          python exword/spu/tests/test_qemu_fsi.py --qemu "$bin/qemu-system-sh4eb.exe" --plugin "$bin/spu_plugin.dll" --out build/spu-tests/fsi-wav
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         if: always()

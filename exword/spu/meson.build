@@ -4,7 +4,7 @@ if not have_system or not get_option('plugins') or host_os not in ['linux', 'win
   subdir_done()
 endif
 
-spu_sources = files('native_core.c')
+spu_sources = files('native_core.c', 'spu_dma.c')
 spu_plugin_sources = spu_sources + files('spu_plugin.c')
 spu_plugin_links = []
 spu_plugin_link_deps = []

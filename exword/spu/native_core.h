@@ -61,7 +61,7 @@ unsigned spu_run(Core *d, unsigned budget);
 const Effect *spu_effects(Core *d);
 void spu_read_done(Core *d, unsigned val, unsigned ctrl);
 /* Experimental FSI TX FIFO. Per-core instance, two ports. A configured
- * port reports its actual queued word count in ST[16:8]. Each accepted
+ * port reports its actual queued frame count in ST[16:8]. Each accepted
  * write emits SPU_FSI_TX (addr=port, value=raw 24-bit word). The consumer
  * cadence is supplied by the host in DSP cycles/word; no silicon claim.
  * Zero period means manual drain; zero capacity disables the model. */
@@ -79,6 +79,7 @@ int spu_fsi_clock(Core *d, unsigned port, unsigned hz, unsigned rate);
 int spu_fsi_enable(Core *d, unsigned port, int enable);
 int spu_irq_route(Core *d, unsigned bit, unsigned vector);
 int spu_fsi_irq(Core *d, unsigned port, unsigned threshold, unsigned bit, unsigned vector);
+int spu_fsi_register_irq(Core *d, unsigned port, unsigned threshold, unsigned vector);
 uint64_t spu_irq_entries(Core *d);
 uint64_t spu_opcode_count(Core *d, unsigned major);
 void spu_trace_opcodes(Core *d, int enabled);
