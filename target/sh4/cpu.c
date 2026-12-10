@@ -53,6 +53,12 @@ static TCGTBCPUState superh_get_tb_cpu_state(CPUState *cs)
             | (env->sr & TB_FLAG_SR_MASK)
             | (env->movcal_backup ? TB_FLAG_PENDING_MOVCA : 0) /* Bit 3 */
             | (env->ubc.active ? TB_FLAG_UBC : 0);
+    if ((env->features & SH_FEATURE_DSP) && (env->sr & (1u << SR_DSP))) {
+        flags |= TB_FLAG_DSP_MODE;
+        if (env->sr & SR_RC_MASK) {
+            flags |= TB_FLAG_DSP_REPEAT;
+        }
+    }
 #ifdef CONFIG_USER_ONLY
     flags |= TB_FLAG_UNALIGN * !cs->prctl_unalign_sigbus;
 #endif

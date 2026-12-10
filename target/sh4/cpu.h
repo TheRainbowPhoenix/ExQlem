@@ -40,6 +40,9 @@
 #define SR_RB 29
 #define SR_BL 28
 #define SR_FD 15
+#define SR_DSP 12
+#define SR_RC_MASK 0x0fff0000u
+#define SR_SH4AL_MASK 0x7fff1fffu
 #define SR_M  9
 #define SR_Q  8
 #define SR_I3 7
@@ -92,6 +95,8 @@
 #define TB_FLAG_FPSCR_PR         FPSCR_PR               /* 19 */
 #define TB_FLAG_FPSCR_SZ         FPSCR_SZ               /* 20 */
 #define TB_FLAG_FPSCR_FR         FPSCR_FR               /* 21 */
+#define TB_FLAG_DSP_MODE         (1u << 22)
+#define TB_FLAG_DSP_REPEAT       (1u << 23)
 #define TB_FLAG_SR_RB            (1 << SR_RB)           /* 29 */
 #define TB_FLAG_SR_MD            (1 << SR_MD)           /* 30 */
 
@@ -131,6 +136,7 @@ typedef struct tlb_t {
 enum sh_features {
     SH_FEATURE_SH4A = 1,
     SH_FEATURE_BCR3_AND_BCR4 = 2,
+    SH_FEATURE_DSP = 4,
 };
 
 typedef struct memory_content {
@@ -171,6 +177,10 @@ typedef struct CPUArchState {
 #endif
         };
     };
+
+    /* SH4AL-DSP data-register indices match the MOVS Ds field. */
+    uint32_t dsp_regs[16];
+    uint32_t dsp_rs, dsp_re, dsp_mod, dsp_dsr;
 
     /* float point status register */
     float_status fp_status;

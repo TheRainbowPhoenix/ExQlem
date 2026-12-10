@@ -3569,6 +3569,7 @@ static void exword_init(MachineState *machine)
     g_m = m;
     cpu = SUPERH_CPU(cpu_create(machine->cpu_type));
     m->env = &cpu->env;
+    m->env->features |= SH_FEATURE_DSP;
     m->cs = CPU(cpu);
     if (m->cp) {
         m->gw = CP_GW; m->gh = CP_GH; m->vx = CP_VX; m->vy = 0;

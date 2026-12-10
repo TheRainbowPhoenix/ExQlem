@@ -71,6 +71,7 @@ static TCGv cpu_vbr, cpu_sgr, cpu_dbr, cpu_mach, cpu_macl;
 static TCGv cpu_pr, cpu_fpscr, cpu_fpul;
 static TCGv cpu_lock_addr, cpu_lock_value;
 static TCGv cpu_fregs[32];
+static TCGv cpu_dsp_regs[16], cpu_dsp_rs, cpu_dsp_re, cpu_dsp_mod, cpu_dsp_dsr;
 
 /* internal register indexes */
 static TCGv cpu_flags, cpu_delayed_pc, cpu_delayed_cond;
@@ -102,6 +103,23 @@ void sh4_translate_init(void)
                                               gregnames[i]);
     }
     memcpy(cpu_gregs + 24, cpu_gregs + 8, 8 * sizeof(TCGv));
+
+    static const char * const dspnames[16] = {
+        "DSP0", "DSP1", "DSP2", "DSP3", "DSP4", "A1", "DSP6", "A0",
+        "X0", "X1", "Y0", "Y1", "M0", "A1G", "M1", "A0G"
+    };
+    for (i = 0; i < 16; i++) {
+        cpu_dsp_regs[i] = tcg_global_mem_new_i32(tcg_env,
+            offsetof(CPUSH4State, dsp_regs[i]), dspnames[i]);
+    }
+    cpu_dsp_rs = tcg_global_mem_new_i32(tcg_env,
+        offsetof(CPUSH4State, dsp_rs), "RS");
+    cpu_dsp_re = tcg_global_mem_new_i32(tcg_env,
+        offsetof(CPUSH4State, dsp_re), "RE");
+    cpu_dsp_mod = tcg_global_mem_new_i32(tcg_env,
+        offsetof(CPUSH4State, dsp_mod), "MOD");
+    cpu_dsp_dsr = tcg_global_mem_new_i32(tcg_env,
+        offsetof(CPUSH4State, dsp_dsr), "DSR");
 
     cpu_pc = tcg_global_mem_new_i32(tcg_env,
                                     offsetof(CPUSH4State, pc), "PC");
@@ -388,6 +406,149 @@ static inline void gen_store_fpr64(DisasContext *ctx, TCGv_i64 t, int reg)
         goto do_illegal;                      \
     }
 
+/*
+ * SH4AL-DSP single memory moves and extended repeat loops.
+ * Encoding and transfer semantics cross-checked against RuK sh4cc
+ * ruk/jcore/dsp.py (CPU73050 tables). Unsupported P/XY and conventional
+ * SETRC encodings remain illegal; never decode them as FPU instructions.
+ */
+static bool dsp_valid_reg(unsigned d)
+{
+    return d == 5 || d == 7 || d >= 8;
+}
+
+static void gen_dsp_guard(unsigned d)
+{
+    if (d == 5 || d == 7) {
+        tcg_gen_sari_i32(cpu_dsp_regs[d + 8], cpu_dsp_regs[d], 31);
+    }
+}
+
+static void gen_dsp_movs(DisasContext *ctx)
+{
+    static const unsigned as[4] = {4, 5, 2, 3};
+    unsigned d = B7_4, m = B3_0;
+    unsigned n = as[(ctx->opcode >> 8) & 3];
+    unsigned size = (m & 2) ? 4 : 2;
+    TCGv addr = tcg_temp_new_i32();
+    TCGv value = tcg_temp_new_i32();
+
+    tcg_gen_mov_i32(addr, REG(n));
+    if (m < 4) {
+        tcg_gen_subi_i32(addr, addr, size);
+    }
+    if (m & 1) {
+        if (size == 4) {
+            tcg_gen_mov_i32(value, cpu_dsp_regs[d]);
+        } else {
+            tcg_gen_shri_i32(value, cpu_dsp_regs[d], 16);
+        }
+        tcg_gen_qemu_st_i32(value, addr, ctx->memidx,
+            (size == 4 ? MO_TEUL : MO_TEUW) | UNALIGN(ctx));
+    } else {
+        tcg_gen_qemu_ld_i32(value, addr, ctx->memidx,
+            (size == 4 ? MO_TEUL : MO_TEUW) | UNALIGN(ctx));
+        if (size == 2) {
+            if (d == 13 || d == 15) {
+                tcg_gen_ext8s_i32(value, value);
+            } else {
+                tcg_gen_shli_i32(value, value, 16);
+            }
+        }
+        tcg_gen_mov_i32(cpu_dsp_regs[d], value);
+        gen_dsp_guard(d);
+    }
+    if (m < 4) {
+        tcg_gen_mov_i32(REG(n), addr);
+    } else if (m >= 12) {
+        tcg_gen_add_i32(REG(n), REG(n), REG(8));
+    } else if (m >= 8) {
+        tcg_gen_addi_i32(REG(n), REG(n), size);
+    }
+}
+
+static void gen_dsp_ldrc(DisasContext *ctx, TCGv value)
+{
+    tcg_gen_andi_i32(cpu_sr, cpu_sr, ~0xcu);
+    tcg_gen_deposit_i32(cpu_sr, cpu_sr, value, 16, 12);
+    tcg_gen_ori_i32(cpu_dsp_re, cpu_dsp_re, 1);
+    ctx->base.is_jmp = DISAS_STOP;
+}
+
+/* Return true for a recognized DSP register transfer. */
+static bool gen_dsp_transfer(DisasContext *ctx)
+{
+    unsigned top = B15_12, field = B7_4, sub = B3_0, n = B11_8;
+    TCGv target = NULL;
+    int data = -1;
+    bool control = false;
+
+    if ((top == 0 && sub == 2) ||
+        (top == 4 && (sub == 3 || sub == 7 || sub == 14))) {
+        control = true;
+        switch (field) {
+        case 5: target = cpu_dsp_mod; break;
+        case 6: target = cpu_dsp_rs; break;
+        case 7: target = cpu_dsp_re; break;
+        }
+    } else if ((top == 0 && sub == 10) ||
+               (top == 4 && (sub == 2 || sub == 6 || sub == 10))) {
+        if (field == 6) {
+            target = cpu_dsp_dsr;
+        } else if (field >= 7 && field <= 11) {
+            data = field;
+            target = cpu_dsp_regs[data];
+        }
+    }
+    if (!target) {
+        return false;
+    }
+    if (top == 0) {
+        tcg_gen_mov_i32(REG(n), target);
+    } else if (sub == (control ? 14 : 10)) {
+        tcg_gen_mov_i32(target, REG(n));
+        if (data >= 0) {
+            gen_dsp_guard(data);
+        }
+    } else if (sub == (control ? 3 : 2)) {
+        TCGv addr = tcg_temp_new_i32();
+        tcg_gen_subi_i32(addr, REG(n), 4);
+        tcg_gen_qemu_st_i32(target, addr, ctx->memidx, MO_TEUL | UNALIGN(ctx));
+        tcg_gen_mov_i32(REG(n), addr);
+    } else {
+        tcg_gen_qemu_ld_i32(target, REG(n), ctx->memidx, MO_TEUL | UNALIGN(ctx));
+        tcg_gen_addi_i32(REG(n), REG(n), 4);
+        if (data >= 0) {
+            gen_dsp_guard(data);
+        }
+    }
+    return true;
+}
+
+/* Extended loops use RE as an inclusive instruction address; RC is in SR.
+ * End the TB dynamically on the final instruction, allowing interrupts and
+ * avoiding stale repeat state in translated blocks. Straight-line loop
+ * bodies are supported here; branch/delay-slot loop ends need further work.
+ */
+static void gen_dsp_repeat_end(DisasContext *ctx)
+{
+    TCGLabel *skip = gen_new_label();
+    TCGv end = tcg_temp_new_i32();
+    TCGv count = tcg_temp_new_i32();
+
+    tcg_gen_andi_i32(end, cpu_dsp_re, ~1u);
+    tcg_gen_brcondi_i32(TCG_COND_NE, end, ctx->base.pc_next, skip);
+    tcg_gen_extract_i32(count, cpu_sr, 16, 12);
+    tcg_gen_brcondi_i32(TCG_COND_EQ, count, 0, skip);
+    tcg_gen_subi_i32(count, count, 1);
+    tcg_gen_deposit_i32(cpu_sr, cpu_sr, count, 16, 12);
+    tcg_gen_movcond_i32(TCG_COND_NE, cpu_pc, count, tcg_constant_i32(0),
+        cpu_dsp_rs, tcg_constant_i32(ctx->base.pc_next + 2));
+    gen_save_cpu_state(ctx, false);
+    tcg_gen_exit_tb(NULL, 0);
+    gen_set_label(skip);
+}
+
 static void _decode_opc(DisasContext * ctx)
 {
     /* This code tries to make movcal emulation sufficiently
@@ -424,6 +585,38 @@ static void _decode_opc(DisasContext * ctx)
 #if 0
     fprintf(stderr, "Translating opcode 0x%04x\n", ctx->opcode);
 #endif
+
+    if (ctx->tbflags & TB_FLAG_DSP_MODE) {
+        unsigned op = ctx->opcode;
+
+        if ((op & 0xff00) == 0x8c00 || (op & 0xff00) == 0x8e00) {
+            TCGv dst = (op & 0x0200) ? cpu_dsp_re : cpu_dsp_rs;
+            tcg_gen_movi_i32(dst, ctx->base.pc_next + 4 + 2 * B7_0s);
+            return;
+        }
+        if ((op & 0xff00) == 0x8a00 || (op & 0xf0ff) == 0x4034) {
+            gen_dsp_ldrc(ctx, (op & 0xff00) == 0x8a00 ?
+                tcg_constant_i32(B7_0) : REG(B11_8));
+            return;
+        }
+        if (op == 0x0088 || op == 0x0098 || op == 0x00c8) {
+            tcg_gen_andi_i32(cpu_sr, cpu_sr, ~0xc00u);
+            tcg_gen_ori_i32(cpu_sr, cpu_sr,
+                op == 0x0098 ? 0x400 : op == 0x00c8 ? 0x800 : 0);
+            return;
+        }
+        if (gen_dsp_transfer(ctx)) {
+            return;
+        }
+        if ((op & 0xfc00) == 0xf400 && dsp_valid_reg(B7_4)) {
+            gen_dsp_movs(ctx);
+            return;
+        }
+        if ((op & 0xf000) == 0xf000 ||
+            (op & 0xff00) == 0x8200 || (op & 0xf0ff) == 0x4014) {
+            goto do_illegal;
+        }
+    }
 
     switch (ctx->opcode) {
     case 0x0019: /* div0u */
@@ -1379,7 +1572,7 @@ static void _decode_opc(DisasContext * ctx)
         CHECK_PRIVILEGED
         {
             TCGv val = tcg_temp_new();
-            tcg_gen_andi_i32(val, REG(B11_8), 0x700083f3);
+            tcg_gen_andi_i32(val, REG(B11_8), (ctx->features & SH_FEATURE_DSP) ? SR_SH4AL_MASK : 0x700083f3);
             gen_write_sr(val);
             ctx->base.is_jmp = DISAS_STOP;
         }
@@ -1390,7 +1583,7 @@ static void _decode_opc(DisasContext * ctx)
             TCGv val = tcg_temp_new();
             tcg_gen_qemu_ld_i32(val, REG(B11_8), ctx->memidx,
                                 MO_TESL | MO_ALIGN);
-            tcg_gen_andi_i32(val, val, 0x700083f3);
+            tcg_gen_andi_i32(val, val, (ctx->features & SH_FEATURE_DSP) ? SR_SH4AL_MASK : 0x700083f3);
             gen_write_sr(val);
             tcg_gen_addi_i32(REG(B11_8), REG(B11_8), 4);
             ctx->base.is_jmp = DISAS_STOP;
@@ -1804,6 +1997,12 @@ static void decode_opc(DisasContext * ctx)
     uint32_t old_flags = ctx->envflags;
 
     _decode_opc(ctx);
+
+    if ((ctx->tbflags & TB_FLAG_DSP_REPEAT) &&
+        ctx->base.is_jmp == DISAS_NEXT &&
+        !((old_flags | ctx->envflags) & TB_FLAG_DELAY_SLOT_MASK)) {
+        gen_dsp_repeat_end(ctx);
+    }
 
     if (old_flags & TB_FLAG_DELAY_SLOT_MASK) {
         /* go out of the delay slot */
