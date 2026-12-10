@@ -542,6 +542,11 @@ jobs:
           print('Complete serial record regression passed')
           PY
 
+      - name: SH4AL-DSP raw-opcode regression
+        run: |
+          python3 exword/tools/dsptest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine classpad
+          python3 exword/tools/dsptest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --machine exword
+
       - name: Self-tests (exword)
         run: python3 exword/tools/selftest.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb
 
@@ -571,6 +576,15 @@ jobs:
       - name: Unpack native Windows emulator
         shell: pwsh
         run: Expand-Archive artifacts/exqlem/ExQlem-windows-x86_64.zip -DestinationPath artifacts/exqlem
+      - name: SH4AL-DSP raw-opcode regression
+        shell: pwsh
+        run: |
+          $qemu = 'artifacts/exqlem/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe'
+          python exword/tools/dsptest.py --qemu $qemu --machine classpad
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python exword/tools/dsptest.py --qemu $qemu --machine exword
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Self-tests (exword)
         shell: pwsh
         run: |
