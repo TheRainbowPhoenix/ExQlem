@@ -8,14 +8,39 @@ extern "C" {
 /* Each instance belongs to one worker. Do not access it from another thread
  * while spu_run is in progress. Effects are valid until the next run. */
 typedef struct SpuCore Core;
-typedef struct { int32_t op,reg,src,sp,ptr,upd,imm,acc; } Move;
-typedef struct { uint32_t word; Move m[2], opm[2]; } Insn;
-typedef struct { uint32_t sp,addr,value,aux; uint64_t cycle; } Effect;
+typedef struct {
+    int32_t op, reg, src, sp, ptr, upd, imm, acc;
+} Move;
+typedef struct {
+    uint32_t word;
+    Move m[2], opm[2];
+} Insn;
+typedef struct {
+    uint32_t sp, addr, value, aux;
+    uint64_t cycle;
+} Effect;
 enum SpuEffectSpace { SPU_X, SPU_Y, SPU_IO, SPU_BT_WRITE, SPU_BT_READ, SPU_FSI_TX, SPU_FSI_DAC };
-enum SpuStat { SPU_CYCLES, SPU_EXECUTED, SPU_GRANTED, SPU_TRANSFERS, SPU_PC,
-    SPU_STOP, SPU_ERROR, SPU_FAULT_WORD, SPU_FETCHES, SPU_X_READS, SPU_Y_READS,
-    SPU_IO_READS, SPU_X_WRITES, SPU_Y_WRITES, SPU_IO_WRITES, SPU_IDLE,
-    SPU_UNSERVED, SPU_CREDIT, SPU_LATENCY };
+enum SpuStat {
+    SPU_CYCLES,
+    SPU_EXECUTED,
+    SPU_GRANTED,
+    SPU_TRANSFERS,
+    SPU_PC,
+    SPU_STOP,
+    SPU_ERROR,
+    SPU_FAULT_WORD,
+    SPU_FETCHES,
+    SPU_X_READS,
+    SPU_Y_READS,
+    SPU_IO_READS,
+    SPU_X_WRITES,
+    SPU_Y_WRITES,
+    SPU_IO_WRITES,
+    SPU_IDLE,
+    SPU_UNSERVED,
+    SPU_CREDIT,
+    SPU_LATENCY
+};
 Core *spu_new(void);
 void spu_free(Core *d);
 void spu_decode_move(unsigned m, Move out[2]);
@@ -50,11 +75,11 @@ uint64_t spu_fsi_stat(Core *d, unsigned port, unsigned stat);
 /* Clocked PCM mode: complete frames at rational hz/rate intervals.
  * SPU_FSI_DAC value=24-bit PCM, aux=channel | 0x100 for underrun silence.
  * Explicit enable permits FIFO prefill. IRQ route is experimental. */
-int spu_fsi_clock(Core*d,unsigned port,unsigned hz,unsigned rate);
-int spu_fsi_enable(Core*d,unsigned port,int enable);
-int spu_irq_route(Core*d,unsigned bit,unsigned vector);
-int spu_fsi_irq(Core*d,unsigned port,unsigned threshold,unsigned bit,unsigned vector);
-uint64_t spu_irq_entries(Core*d);
+int spu_fsi_clock(Core *d, unsigned port, unsigned hz, unsigned rate);
+int spu_fsi_enable(Core *d, unsigned port, int enable);
+int spu_irq_route(Core *d, unsigned bit, unsigned vector);
+int spu_fsi_irq(Core *d, unsigned port, unsigned threshold, unsigned bit, unsigned vector);
+uint64_t spu_irq_entries(Core *d);
 uint64_t spu_opcode_count(Core *d, unsigned major);
 void spu_trace_opcodes(Core *d, int enabled);
 /* Experimental external IRQ entry at an IDLE boundary. Caller supplies
