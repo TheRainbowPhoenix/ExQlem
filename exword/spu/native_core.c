@@ -4,6 +4,7 @@
  * not the unrelated PS2 SPU2-X audio ISA. Unsupported encodings fail closed.
  */
 #include "native_core.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>

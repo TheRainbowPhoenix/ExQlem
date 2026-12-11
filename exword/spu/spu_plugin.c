@@ -15,6 +15,7 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define GLOBAL 0xfe2ffc00u
 #define CPG 0x04150000u
+#define FSI 0xfe3c0000u
 static const unsigned sizes[] = {0x28000, 0x38000, 0xc000}, offsets[] = {0, 0x40000, 0x80000};
 static unsigned bank[4], cpg[64], global_reset, rst[2] = {1, 1}, hold[2] = {1, 1};
 static uint64_t ticks, quantum = 8192, worker_quantum = 32768, cpu_default = 58982400,
@@ -84,6 +85,12 @@ static unsigned is_mapped_io(unsigned a)
            (a >= 0xff20 && a <= 0xff23) || (a >= 0xff40 && a <= 0xff43) ||
            (a >= 0xff46 && a <= 0xff5d) || (a >= 0xff80 && a <= 0xff96 && ((a - 0xff80) % 8) < 7) ||
            (a >= 0xffa0 && a <= 0xffa9 && ((a - 0xffa0) % 4) < 2);
+}
+static bool is_fsi_io(unsigned a)
+{
+    unsigned off = a - fsi_base;
+    return off <= 0x0b || (off >= 0x10 && off <= 0x1b) ||
+           (off >= 0x80 && off <= 0x86);
 }
 static uint32_t host_io_address(unsigned i, unsigned a)
 {
@@ -252,6 +259,13 @@ static void start_core(unsigned i)
                 }
             }
     }
+    if (i == fsi_core && fsi_register_irq) {
+        for (unsigned off = 0; off <= 0x86; off++) {
+            if (is_fsi_io(fsi_base + off) && off != 2 && off != 18 &&
+                off != 9 && off != 25)
+                spu_set(d, SPU_IO, fsi_base + off, read_physical_word(FSI + 4 * off, 4));
+        }
+    }
     w[i].core = d;
     fprintf(stderr, "SPU: DSP%u started pure-c PC=%04x\n", i, vector_start ? pc : 0);
 }
@@ -284,6 +298,8 @@ static void flush_core_effects(unsigned i)
         } else if (e->sp == SPU_IO) {
             if (is_mapped_io(a))
                 write_physical_word(host_io_address(i, a), 4, v << (a == 0xff0a ? 8 : 0));
+            else if (i == fsi_core && fsi_register_irq && is_fsi_io(a))
+                write_physical_word(FSI + 4 * (a - fsi_base), 4, spu_get(d, SPU_IO, a));
         } else if (e->sp == SPU_FSI_TX) {
             if (i == fsi_core && a < 2 && fsi_raw[a]) {
                 unsigned char b[3] = {v >> 16, v >> 8, v};
@@ -321,6 +337,13 @@ static void flush_core_effects(unsigned i)
             for (unsigned r = 0xff5a; r <= 0xff5c; r++)
                 write_physical_word(host_io_address(i, r), 4, spu_get(d, SPU_IO, r));
         }
+    }
+    if (i == fsi_core && fsi_register_irq) {
+        /* Publish hardware-produced FIFO occupancy and pending bits to SH4. */
+        const unsigned status[] = {2, 18, 0x80, 0x81, 0x82};
+        for (unsigned k = 0; k < sizeof(status) / sizeof(status[0]); k++)
+            write_physical_word(FSI + 4 * status[k], 4,
+                                spu_get(d, SPU_IO, fsi_base + status[k]));
     }
 }
 static bool core_can_run(unsigned i)
@@ -394,6 +417,16 @@ static void grant_dsp_cycles(uint64_t n)
 
 static void observe_host_store(uint32_t a, unsigned n, unsigned v)
 {
+    if (fsi_register_irq && a >= FSI && a < FSI + 0x300) {
+        unsigned off = (a - FSI) / 4;
+        Core *d = w[fsi_core].core;
+        if (d && is_fsi_io(fsi_base + off)) {
+            if (n != 4)
+                v = read_physical_word(a & ~3u, 4);
+            spu_set(d, SPU_IO, fsi_base + off, v);
+        }
+        return;
+    }
     if (n != 4) {
         if (a >= 0xfe200000 && (a & 0xfffff) < 0x90000) {
             a &= ~3u;

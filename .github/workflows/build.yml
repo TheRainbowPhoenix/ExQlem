@@ -552,6 +552,15 @@ jobs:
           print('Complete serial record regression passed')
           PY
 
+      - name: Native Exword FSI audio (packaged Linux emulator)
+        run: |
+          python3 exword/spu/tests/test_fsi_native.py --qemu artifacts/exqlem/bin/qemu-system-sh4eb --plugin artifacts/exqlem/bin/spu_plugin.so --out build/fsi-native
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ExQlem-FSI-native-linux
+          path: build/fsi-native/
+          if-no-files-found: warn
       - name: SPU2 core regression (packaged Linux library)
         run: |
           python3 exword/spu/tests/run_core_tests.py --library artifacts/exqlem/bin/native_core.so --out build/spu-tests
