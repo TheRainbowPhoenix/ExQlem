@@ -1,3 +1,4 @@
+#include <stdio.h>
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * ClassPad SPU2 execution core. Fixed cells, RAM and queued effects; no Python
  * calls or global mutable state. Derived from the supplied ClassPad ISA model,
@@ -425,14 +426,26 @@ static void io_write(Core *d, unsigned a, unsigned v)
 }
 /* X/Y/IO addressing and memory-side effects. */
 
+int spu_io_trace;
 static uint32_t read_memory(Core *d, unsigned sp, unsigned a)
 {
     a &= 65535;
     d->reads[sp]++;
-    if (sp == IO)
-        return io_read(d, a);
+    if (sp == IO) {
+        uint32_t rv = io_read(d, a);
+        if (spu_io_trace > 0 && a >= 0xff40) {
+            spu_io_trace--;
+            fprintf(stderr, "SPU: io read %04x = %06x at pc %04x\n", a, rv, d->pc);
+        }
+        return rv;
+    }
     if (sp == Y)
         return d->y[a < NY ? a : NY - 1];
+    if (spu_io_trace > 0 && getenv("SPU_XREAD") && a < NX &&
+        ((d->pc >= 0x1277 && d->pc < 0x1330) || (d->pc >= 0x2912 && d->pc < 0x2932))) {
+        spu_io_trace--;
+        fprintf(stderr, "SPU: x read %04x = %06x at pc %04x\n", a, d->x[a], d->pc);
+    }
     if (a >= NX)
         return d->uf_valid && d->uf_addr == a && d->steps - d->uf_step <= 1 ? d->uf_val : d->xlatch;
     return d->xlatch = d->x[a];

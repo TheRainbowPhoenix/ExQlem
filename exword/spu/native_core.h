@@ -89,6 +89,8 @@ void spu_trace_opcodes(Core *d, int enabled);
  * Returns 1 on entry, 0 if masked/not IDLE, -1 if unsafe state/vector. */
 int spu_irq_wake(Core *d, unsigned vector);
 uint64_t spu_stat(Core *d, unsigned k);
+/* Debug: number of upcoming IO reads (>= 0xff40) to print on stderr. */
+extern int spu_io_trace;
 #ifdef __cplusplus
 }
 #endif

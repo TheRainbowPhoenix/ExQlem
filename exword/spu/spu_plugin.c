@@ -163,6 +163,8 @@ static void log_core_stats(unsigned i)
 static void reset_core(unsigned i)
 {
     log_core_stats(i);
+    if (w[i].core)
+        fprintf(stderr, "SPU: DSP%u irq entries %" PRIu64 "\n", i, spu_irq_entries(w[i].core));
     if (w[i].core) {
         if (i == fsi_core)
             for (unsigned j = 0; j < 2; j++)
@@ -197,8 +199,15 @@ static void start_core(unsigned i)
 {
     if (!global_reset || rst[i] || hold[i] || w[i].core)
         return;
+    static bool bank_note;
+    if (!bank_note &&
+        (bank[0] != 255 || bank[1] != 0xff00 || bank[2] != 255 || bank[3] != 0xff00)) {
+        bank_note = true;
+        fprintf(stderr, "SPU: bank profile %x %x %x %x: modelled as full-size memories\n", bank[0],
+                bank[1], bank[2], bank[3]);
+    }
     if ((bank[0] != 255 || bank[1] != 0xff00 || bank[2] != 255 || bank[3] != 0xff00) &&
-        !getenv("SPU_ACCEPT_BANKS")) {
+        getenv("SPU_STRICT_BANKS")) {
         fprintf(stderr, "SPU: DSP%u refused unsupported bank profile %x %x %x %x\n", i, bank[0],
                 bank[1], bank[2], bank[3]);
         return;
@@ -243,8 +252,12 @@ static void start_core(unsigned i)
     spu_bus_latency(d, latency);
     if (vector_start)
         spu_start_pc(d, pc);
-    if (mailbox_irq)
+    if (mailbox_irq) {
         spu_irq_route(d, 16, 3);
+        /* DMA-complete event: unmasked by the stock firmware in IEMASKD (bit 21 on DSP0,
+         * bit 20 on DSP1) and serviced by the vector-2 entry (PM 0x1fa1). */
+        spu_irq_route(d, 21 - i, getenv("SPU_DMA_VEC") ? atoi(getenv("SPU_DMA_VEC")) : 2);
+    }
     if (i == fsi_core) {
         spu_fsi_map(d, fsi_base);
         for (unsigned j = 0; j < 2; j++)
@@ -278,15 +291,76 @@ static void calculate_clock_rates(uint64_t *cpu, uint64_t *spu)
         mul /= 2;
     uint64_t pll = mul && frq ? 32768ull * mul * (((frq >> 24) & 63) + 1) : pll_default;
     *cpu = mul && frq ? pll >> (((frq >> 20) & 15) + 1) : cpu_default;
-    uint64_t alt = getenv("SPU_CLK_SRC3_HZ") ? strtoull(getenv("SPU_CLK_SRC3_HZ"), NULL, 0) : 0;
-    uint64_t source[] = {mul && frq ? pll / 2 : pll, pll2, alt, alt};
-    *spu = cpg[0x38 / 4] &
-                   (getenv("SPU_MSTP_MASK") ? strtoul(getenv("SPU_MSTP_MASK"), NULL, 0) : 0x200)
-               ? 0
-               : source[(clk >> 7) & 3] / ((clk & 63) + 1);
+    uint64_t source[] = {mul && frq ? pll / 2 : pll, pll2, 0, 0};
+    /* ROM: MSTPCR2 bit 9 stops the SPU module, SPUCLKCR bit 8 gates its clock,
+     * bit 7 selects the source (0 PLL1, 1 PLL2) and bits 5:0 divide it. */
+    bool gated = (cpg[0x38 / 4] & 0x200) || (clk & 0x100);
+    *spu = gated ? 0 : source[(clk >> 7) & 1] / ((clk & 63) + 1);
 }
 /* All workers are stopped before applying ordered effects to guest memory. */
 
+/* DSP DMA channel c (IO 0xff80 + 8c: SBAR SAR DBAR DAR TCR SHPRI CHCR; ring LSA/LEA at
+ * 0xffa0 + 4c). Observed ROM use: SBAR = ring base >> 8, SAR = low 24 bits of the current
+ * SDRAM byte address, DAR = byte offset in the core window (X words live at +0x40000),
+ * LSA/LEA bound the destination ring, TCR counts 24-bit words filled from packed bytes.
+ * Completion is immediate: TE (CHCR bit 1) is set and DE cleared. Semantics are inferred. */
+static void dsp_dma(unsigned i, unsigned c)
+{
+    Core *d = w[i].core;
+    unsigned r = 0xff80 + 8 * c;
+    unsigned sbar = spu_get(d, SPU_IO, r), sar = spu_get(d, SPU_IO, r + 1);
+    unsigned dar = spu_get(d, SPU_IO, r + 3), tcr = spu_get(d, SPU_IO, r + 4);
+    unsigned chcr = spu_get(d, SPU_IO, r + 6);
+    unsigned lsa = spu_get(d, SPU_IO, 0xffa0 + 4 * c), lea = spu_get(d, SPU_IO, 0xffa1 + 4 * c);
+    uint32_t base = 0xfe200000 + i * 0x100000;
+    if (getenv("SPU_TRACE"))
+        fprintf(stderr,
+                "SPU: dsp%u dma%u sbar=%06x sar=%06x dar=%06x tcr=%x chcr=%06x ring=%x-%x\n", i, c,
+                sbar, sar, dar, tcr, chcr, lsa, lea);
+    if (sbar && tcr && dar >= offsets[1] && dar < offsets[1] + sizes[1] && tcr < 0x10000) {
+        uint32_t src = ((sbar >> 16) << 24) | (sar & 0xffffff);
+        unsigned nbytes = tcr * 3;
+        uint8_t *tmp = malloc(nbytes);
+        if (tmp && read_physical_buffer(src, nbytes)) {
+            memcpy(tmp, buf->data, nbytes);
+            for (unsigned k = 0; k < tcr; k++) {
+                unsigned v = tmp[3 * k] << 16 | tmp[3 * k + 1] << 8 | tmp[3 * k + 2];
+                unsigned idx = (dar - offsets[1]) / 4;
+                spu_set(d, SPU_X, idx, v);
+                write_physical_word(base + dar, 4, v << 8);
+                dar += 4;
+                if (lea && dar - offsets[1] >= lea)
+                    dar = offsets[1] + lsa;
+            }
+            sar = (sar + nbytes) & 0xffffff;
+        }
+        free(tmp);
+        spu_set(d, SPU_IO, r + 1, sar);
+        spu_set(d, SPU_IO, r + 3, dar);
+    }
+    spu_set(d, SPU_IO, r + 4, 0);
+    spu_set(d, SPU_IO, r + 6, (chcr & ~1u) | 2);
+    if (mailbox_irq && c != 2) {
+        spu_set(d, SPU_IO, 0xff4b, 1u << (21 - i));
+        static int pctrace_done;
+        if (getenv("SPU_PCTRACE") && !pctrace_done++) {
+            unsigned last = ~0u;
+            spu_io_trace = 400;
+            for (unsigned k = 0; k < 3000; k++) {
+                spu_run(d, 1);
+                unsigned pc = spu_stat(d, SPU_PC);
+                if (pc != last + 1 && pc != last)
+                    fprintf(stderr, "SPU: pc %04x (step %u stop %u)\n", pc, k,
+                            (unsigned)spu_stat(d, SPU_STOP));
+                last = pc;
+            }
+        }
+        if (getenv("SPU_TRACE"))
+            fprintf(stderr,
+                    "SPU: dsp%u dma%u done, irq entries so far %" PRIu64 " masks %06x %06x\n", i, c,
+                    spu_irq_entries(d), spu_get(d, SPU_IO, 0xff49), spu_get(d, SPU_IO, 0xff4a));
+    }
+}
 static void flush_core_effects(unsigned i)
 {
     Core *d = w[i].core;
@@ -297,9 +371,24 @@ static void flush_core_effects(unsigned i)
         unsigned a = e->addr, v = e->value;
         if (e->sp == SPU_X || e->sp == SPU_Y) {
             unsigned r = e->sp + 1;
+            if (e->sp == SPU_X && a < 0x100 && getenv("SPU_TRACE"))
+                fprintf(stderr, "SPU: dsp%u X[%04x] <= %06x\n", i, a, v);
             if (a < sizes[r] / 4)
                 write_physical_word(base + offsets[r] + a * 4, 4, v << 8);
         } else if (e->sp == SPU_IO) {
+            if (getenv("SPU_TRACE") && a >= 0xff00 &&
+                (a < 0xff4b || a > 0xff4f || getenv("SPU_TRACE_ALL")))
+                fprintf(stderr, "SPU: dsp%u io %04x <= %06x\n", i, a, v);
+            if ((a == 0xff86 || a == 0xff8e || a == 0xff96) && (v & 1)) {
+                spu_set(d, SPU_IO, a, v);
+                dsp_dma(i, (a - 0xff86) / 8);
+            }
+            if (a == 0xff4c) {
+                /* DSP acknowledge: clears the IESETD bits the SH4 raised (bit 16 = mailbox)
+                 * so the ROM's "wait for IESETD[16] clear" before the next command ends. */
+                uint32_t set = host_io_address(i, 0xff4b);
+                write_physical_word(set, 4, read_physical_word(set, 4) & v);
+            }
             if (is_mapped_io(a))
                 write_physical_word(host_io_address(i, a), 4, v << (a == 0xff0a ? 8 : 0));
             else if (i == fsi_core && fsi_register_irq && is_fsi_io(a))
@@ -606,7 +695,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     latency = read_env_number("SPU_BUS_CYCLES", 2);
     cpu_default = read_env_number("SPU_CPU_HZ", 58982400);
     pll_default = read_env_number("SPU_PLL1_HZ", 117964800);
-    pll2 = read_env_number("SPU_PLL2_HZ", 0);
+    pll2 = read_env_number("SPU_PLL2_HZ", 117964800);
     if (!quantum || quantum > 65536 || !worker_quantum || worker_quantum > 65536 || !latency ||
         latency > 65536 || !cpu_default)
         return -1;
