@@ -340,7 +340,22 @@ static uint32_t fsi_status(Core *d, unsigned port)
     FsiTx *f = &d->fsi[port];
     unsigned a = d->fsi_base + 2 + port * 16;
     fsi_advance(d, port, (uint64_t)(d->cursor + d->offset));
-    return (d->io[a] & ~0x1ff00u) | ((f->level / f->frame_words) << 8);
+    unsigned frames = f->level / f->frame_words;
+    unsigned capacity = f->capacity / f->frame_words;
+    uint32_t status = (d->io[a] & ~0x1ff00u) | (frames << 8);
+    if (f->register_irq) {
+        /* Provisional occupancy state, inferred from the stock task at 0x13ba.
+         * The exact half-full boundary and silicon encoding need validation. */
+        unsigned state = 0;
+        if (frames == capacity)
+            state = 3;
+        else if (frames * 2 >= capacity)
+            state = 2;
+        else if (frames)
+            state = 1;
+        status = (status & ~0x300000u) | (state << 20);
+    }
+    return status;
 }
 static uint32_t io_read(Core *d, unsigned a)
 {

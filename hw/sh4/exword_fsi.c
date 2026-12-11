@@ -44,10 +44,8 @@ static void fsi_audio_callback(void *opaque, int avail)
         s->submitted += consumed;
         avail -= consumed * frame_bytes;
     }
-    if (!s->queued && s->active) {
-        AUD_set_active_out(s->voice, 0);
-        s->active = false;
-    }
+    /* QEMU may still own buffered frames. Reset explicitly deactivates
+     * the voice; an empty device queue is not an end-of-stream signal. */
 }
 
 static uint64_t fsi_dodt_read(void *opaque, hwaddr addr, unsigned size)

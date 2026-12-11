@@ -25,6 +25,7 @@ static bool failed;
 static unsigned fsi_core = 1, fsi_capacity = 256, fsi_period = 0, fsi_base = 0, fsi_channels = 1;
 static FILE *fsi_raw[2], *fsi_dac[2];
 static unsigned fsi_rate, fsi_hz, fsi_threshold = 32, fsi_bit = 0, fsi_vector = 4;
+static unsigned fsi_prefill;
 static uint64_t fsi_limit, fsi_written[2], fsi_captured_silent[2];
 static bool fsi_started[2];
 static unsigned mailbox_irq, dma_enabled;
@@ -472,7 +473,7 @@ static void grant_dsp_cycles(uint64_t n)
                 if (i == fsi_core)
                     for (unsigned j = 0; j < 2; j++)
                         if (fsi_clocked(j)) {
-                            if (!fsi_started[j] && spu_fsi_stat(d, j, 0) >= fsi_capacity) {
+                            if (!fsi_started[j] && spu_fsi_stat(d, j, 0) >= fsi_prefill) {
                                 spu_fsi_enable(d, j, 1);
                                 fsi_started[j] = true;
                             }
@@ -678,6 +679,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     fsi_bit = read_env_number("SPU_FSI_IRQ_BIT", 0);
     fsi_vector = read_env_number("SPU_FSI_IRQ_VECTOR", 4);
     fsi_limit = read_env_number("SPU_FSI_CAPTURE_FRAMES", 0);
+    fsi_prefill = read_env_number("SPU_FSI_PREFILL_WORDS", fsi_capacity);
+    if (!fsi_prefill || fsi_prefill > fsi_capacity || fsi_prefill % fsi_channels)
+        return -1;
     mailbox_irq = read_env_number("SPU_MAILBOX_IRQ", 0);
     dma_enabled = read_env_number("SPU_DMA", 0);
     fsi_speaker = read_env_number("SPU_FSI_A_SPEAKER", 0);

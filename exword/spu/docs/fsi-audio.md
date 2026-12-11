@@ -41,3 +41,15 @@ Local tests: `test_dma.py`, `test_fsi_register_irq.py`, `test_clocked.py`,
 `test_qemu_fsi.py`. The latter accepts --dac-only for testing the plugin on
 a pre-bridge QEMU build. The existing build.yml tests the packaged artifacts.
 No proprietary ROMs or streams are tracked.
+
+The experimental register route also models DOFF_ST bits 20–21 as occupancy
+state. Stock DSP1 now refills through its own vector 1 ISR. Set
+SPU_FSI_PREFILL_WORDS=128 for the stock stereo test (256-word FIFO).
+The inferred status encoding still needs hardware validation. The local
+stock scheduler test captures 8000 stereo frames of the original beep,
+and 8000 frames of direct PCM with actual DMA and no FIFO under/overflow.
+The PCM waveform is not yet numerically correct: packing, rate conversion
+and clock relationships still need validation. These are standalone-core
+tests; the full-system stock scheduler has not yet been validated.
+
+Run tests/test_stock_scheduler.py STOCK --out beep-output, or add --pcm.

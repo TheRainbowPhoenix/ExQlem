@@ -82,7 +82,7 @@ def main():
            f'tcp:127.0.0.1:{port},server=on,wait=off', '-S']
     if not a.dac_only:
         cmd += ['-audiodev', f'wav,id=fsi,path={wav},out.frequency={RATE},'
-                'out.channels=2,out.format=s16,out.mixing-engine=off']
+                'out.channels=2,out.format=s16']
     report = {'passed': False, 'command': cmd, 'frames': FRAMES}
     q = None
     with (out / 'stderr.log').open('w') as err:
