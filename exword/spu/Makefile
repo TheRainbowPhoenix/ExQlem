@@ -29,6 +29,7 @@ check: core
 	mkdir -p build/test-results
 	$(PYTHON) tests/test_native_timing.py --out build/test-results/timing.json
 	$(PYTHON) tests/test_audio_control.py --out build/test-results/audio-control.json
+	$(PYTHON) tests/test_fsi_irq.py --out build/test-results/fsi-irq.json
 	set -e; for mode in alu mac move mixed; do \
 	    $(PYTHON) tests/test_native_diff.py --mode $$mode --cases 3000 --out build/test-results/$$mode.json; \
 	done

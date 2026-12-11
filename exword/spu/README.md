@@ -53,6 +53,7 @@ Standalone execution:
 
 Plugin: pass `-plugin /absolute/path/spu_plugin.so` to qemu-system-sh4eb.
 `SPU_START_MODE=legacy` starts PC zero; `vector` uses the PRAM reset entry.
+See [native FSI audio](docs/native-fsi-audio.md) for the Exword audio backend.
 See [runtime invariants](docs/runtime.md) for the execution and concurrency
 model. See [clocked audio notes](docs/clocked-audio.md) for experimental audio and IRQ
 configuration, and [tests](tests/README.md) for reproduction. The supplied ROM,
