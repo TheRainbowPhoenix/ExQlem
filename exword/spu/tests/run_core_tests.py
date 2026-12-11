@@ -25,6 +25,8 @@ def main():
 
     assert run('test_native_timing.py', 'timing')['passed']
     assert run('test_audio_control.py', 'audio-control')['passed']
+    assert run('test_fsi_register_irq.py', 'fsi-register-irq')['passed']
+    assert run('test_dma.py', 'dma')['passed'] == 7
     for mode in ('alu', 'mac', 'move', 'mixed'):
         result = run('test_native_diff.py', mode, '--mode', mode, '--cases', '3000')
         assert result['passed'] == result['cases'] == 3000

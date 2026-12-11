@@ -12,6 +12,7 @@
 #include <inttypes.h>
 #include "qemu-plugin.h"
 #include "native_core.h"
+#include "spu_dma.h"
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define GLOBAL 0xfe2ffc00u
 #define CPG 0x04150000u
@@ -24,9 +25,13 @@ static bool failed;
 static unsigned fsi_core = 1, fsi_capacity = 256, fsi_period = 0, fsi_base = 0, fsi_channels = 1;
 static FILE *fsi_raw[2], *fsi_dac[2];
 static unsigned fsi_rate, fsi_hz, fsi_threshold = 32, fsi_bit = 0, fsi_vector = 4;
+static unsigned fsi_prefill;
 static uint64_t fsi_limit, fsi_written[2], fsi_captured_silent[2];
 static bool fsi_started[2];
-static unsigned mailbox_irq;
+static unsigned mailbox_irq, dma_enabled;
+static bool fsi_speaker, fsi_register_irq;
+static uint64_t dma_words[2];
+static bool dma_fault[2];
 static GByteArray *buf, *write_buf;
 typedef struct {
     Core *core;
@@ -126,6 +131,11 @@ static void wait_for_grant(unsigned i)
 #define S(k) spu_stat(d, k)
 /* Core lifetime, reset and snapshot of guest PRAM/XRAM/YRAM. */
 
+static bool fsi_clocked(unsigned port)
+{
+    return fsi_dac[port] || (port == 0 && fsi_speaker);
+}
+
 static void log_core_stats(unsigned i)
 {
     Core *d = w[i].core;
@@ -153,7 +163,7 @@ static void reset_core(unsigned i)
     if (w[i].core) {
         if (i == fsi_core)
             for (unsigned j = 0; j < 2; j++)
-                if (fsi_raw[j] || fsi_dac[j]) {
+                if (fsi_raw[j] || fsi_clocked(j)) {
                     fprintf(stderr,
                             "SPU: FSI%u accepted=%" PRIu64 " drained=%" PRIu64 " overflow=%" PRIu64
                             " underrun=%" PRIu64 " queued=%" PRIu64 "\n",
@@ -175,6 +185,9 @@ static void reset_core(unsigned i)
                     }
                     fsi_started[j] = false;
                 }
+        if (dma_enabled)
+            fprintf(stderr, "SPU: DSP%u DMA transfers=%" PRIu64 " fault=%d\n", i, dma_words[i],
+                    dma_fault[i]);
         spu_free(w[i].core);
     }
     w[i].core = NULL;
@@ -228,17 +241,26 @@ static void start_core(unsigned i)
     spu_bus_latency(d, latency);
     if (vector_start)
         spu_start_pc(d, pc);
-    if (mailbox_irq)
+    if (mailbox_irq || dma_enabled)
         spu_irq_route(d, 16, 3);
+    if (dma_enabled) {
+        for (unsigned ch = 0; ch < 3; ch++)
+            spu_irq_route(d, ch * 4, 3);
+        dma_fault[i] = false;
+        dma_words[i] = 0;
+    }
     if (i == fsi_core) {
         spu_fsi_map(d, fsi_base);
         for (unsigned j = 0; j < 2; j++)
-            if (fsi_raw[j] || fsi_dac[j]) {
+            if (fsi_raw[j] || fsi_clocked(j)) {
                 spu_fsi_config(d, j, fsi_capacity, fsi_period);
                 spu_fsi_frame_words(d, j, fsi_channels);
-                if (fsi_dac[j]) {
+                if (fsi_clocked(j)) {
                     spu_fsi_clock(d, j, fsi_hz, fsi_rate);
-                    spu_fsi_irq(d, j, fsi_threshold, fsi_bit, fsi_vector);
+                    if (fsi_register_irq)
+                        spu_fsi_register_irq(d, j, fsi_threshold, j + 1);
+                    else
+                        spu_fsi_irq(d, j, fsi_threshold, fsi_bit, fsi_vector);
                 }
             }
     }
@@ -272,8 +294,13 @@ static void flush_core_effects(unsigned i)
             if (a < sizes[r] / 4)
                 write_physical_word(base + offsets[r] + a * 4, 4, v << 8);
         } else if (e->sp == SPU_IO) {
-            if (is_mapped_io(a))
+            if (is_mapped_io(a)) {
+                /* Prevent the legacy board DMA shortcut from performing the
+                 * same transfer twice. The native DMA service owns CHCR. */
+                if (dma_enabled && a >= 0xff80 && a <= 0xff96 && (a & 7) == 6)
+                    v &= ~1u;
                 write_physical_word(host_io_address(i, a), 4, v << (a == 0xff0a ? 8 : 0));
+            }
         } else if (e->sp == SPU_FSI_TX) {
             if (i == fsi_core && a < 2 && fsi_raw[a]) {
                 unsigned char b[3] = {v >> 16, v >> 8, v};
@@ -283,11 +310,15 @@ static void flush_core_effects(unsigned i)
                 }
             }
         } else if (e->sp == SPU_FSI_DAC) {
-            if (i == fsi_core && a < 2 && fsi_dac[a] &&
+            if (i == fsi_core && a < 2 && fsi_clocked(a) &&
                 (!fsi_limit || fsi_written[a] < fsi_limit * fsi_channels)) {
                 unsigned char b[3] = {v >> 16, v >> 8, v};
-                if (fwrite(b, 1, 3, fsi_dac[a]) != 3)
+                if (fsi_dac[a] && fwrite(b, 1, 3, fsi_dac[a]) != 3)
                     failed = true;
+                /* Temporary bridge: only consumed DAC words go to the board
+                 * output port, not writes into the DSP-local FIFO. */
+                if (a == 0 && fsi_speaker)
+                    write_physical_word(0xfe3c0024u, 4, v);
                 fsi_written[a]++;
                 if (e->aux & 0x100)
                     fsi_captured_silent[a]++;
@@ -301,6 +332,94 @@ static void flush_core_effects(unsigned i)
         }
     }
 }
+/* DMA bus transactions run on the vCPU callback after both workers stop.
+ * Restrict the experimental controller to actual SDRAM/DSP RAM and SPUADR.
+ * Inter-DSP GCOM transfers require a separate peripheral handshake model. */
+static bool dma_ram_address(uint32_t address, unsigned *core, unsigned *space, unsigned *cell)
+{
+    if (address < 0xfe200000u || address >= 0xfe400000u || (address & 3))
+        return false;
+    unsigned offset = address & 0xfffff;
+    *core = (address >> 20) & 1;
+    for (unsigned r = 1; r < 3; r++) {
+        if (offset >= offsets[r] && offset - offsets[r] < sizes[r]) {
+            *space = r - 1;
+            *cell = (offset - offsets[r]) / 4;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool dma_bus_read(void *opaque, uint32_t address, uint32_t *value)
+{
+    unsigned core, space, cell;
+    (void)opaque;
+    if (address == 0xfe2ffc28u || address == 0xfe3ffc28u) {
+        *value = read_physical_word(GLOBAL + 0x28, 4);
+        return !failed;
+    }
+    if (dma_ram_address(address, &core, &space, &cell)) {
+        if (w[core].core) {
+            *value = spu_get(w[core].core, space, cell) << 8;
+            return true;
+        }
+    } else if (address < 0x0c000000u || address > 0x0cfffffcu || (address & 3)) {
+        return false;
+    }
+    *value = read_physical_word(address, 4);
+    return !failed;
+}
+
+static bool dma_bus_write(void *opaque, uint32_t address, uint32_t value)
+{
+    unsigned core, space, cell;
+    (void)opaque;
+    if (address == 0xfe2ffc28u || address == 0xfe3ffc28u)
+        return value == read_physical_word(GLOBAL + 0x28, 4) && !failed;
+    if (dma_ram_address(address, &core, &space, &cell)) {
+        if (w[core].core)
+            spu_set(w[core].core, space, cell, value >> 8);
+    } else if (address < 0x0c000000u || address > 0x0cfffffcu || (address & 3)) {
+        return false;
+    }
+    write_physical_word(address, 4, value);
+    return !failed;
+}
+
+static void service_core_dma(unsigned i, unsigned cycles)
+{
+    static const SpuDmaBus bus = {NULL, dma_bus_read, dma_bus_write};
+    Core *d = w[i].core;
+    if (!dma_enabled || dma_fault[i])
+        return;
+    int count = spu_dma_service(d, &bus, cycles);
+    if (count < 0) {
+        fprintf(stderr, "SPU: DSP%u unsupported DMA configuration or bus fault\n", i);
+        dma_fault[i] = true;
+        return;
+    }
+    if (!count)
+        return;
+    dma_words[i] += count;
+    for (unsigned ch = 0; ch < 3; ch++) {
+        unsigned base = 0xff80 + 8 * ch;
+        for (unsigned r = 1; r <= 6; r++) {
+            if (r == 2 || r == 5)
+                continue;
+            uint32_t value = spu_get(d, SPU_IO, base + r);
+            if (r == 6)
+                value &= ~1u;
+            write_physical_word(host_io_address(i, base + r), 4, value);
+        }
+    }
+    for (unsigned r = 0xff48; r <= 0xff4c; r++) {
+        if (r == 0xff49 || r == 0xff4a)
+            continue;
+        write_physical_word(host_io_address(i, r), 4, spu_get(d, SPU_IO, r));
+    }
+}
+
 static bool core_can_run(unsigned i)
 {
     Core *d = w[i].core;
@@ -308,7 +427,8 @@ static bool core_can_run(unsigned i)
         return false;
     return !spu_stat(d, SPU_STOP) ||
            (spu_stat(d, SPU_STOP) == 2 &&
-            (mailbox_irq || (i == fsi_core && (fsi_dac[0] || fsi_dac[1])))) ||
+            (mailbox_irq || dma_enabled ||
+             (i == fsi_core && (fsi_clocked(0) || fsi_clocked(1))))) ||
            (i == fsi_core && (fsi_started[0] || fsi_started[1]));
 }
 static void grant_dsp_cycles(uint64_t n)
@@ -349,16 +469,18 @@ static void grant_dsp_cycles(uint64_t n)
             if (jobs[i]) {
                 flush_core_effects(i);
                 Core *d = w[i].core;
+                service_core_dma(i, jobs[i]);
                 if (i == fsi_core)
                     for (unsigned j = 0; j < 2; j++)
-                        if (fsi_dac[j]) {
-                            if (!fsi_started[j] && spu_fsi_stat(d, j, 0) >= fsi_capacity) {
+                        if (fsi_clocked(j)) {
+                            if (!fsi_started[j] && spu_fsi_stat(d, j, 0) >= fsi_prefill) {
                                 spu_fsi_enable(d, j, 1);
                                 fsi_started[j] = true;
                             }
-                            if (fsi_written[j] && fsi_written[j] % 1024 < 256)
+                            if (fsi_dac[j] && fsi_written[j] && fsi_written[j] % 1024 < 256)
                                 fflush(fsi_dac[j]);
-                            if (fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
+                            if (fsi_dac[j] && fsi_limit &&
+                                fsi_written[j] >= fsi_limit * fsi_channels) {
                                 fflush(fsi_dac[j]);
                             }
                         }
@@ -557,7 +679,15 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     fsi_bit = read_env_number("SPU_FSI_IRQ_BIT", 0);
     fsi_vector = read_env_number("SPU_FSI_IRQ_VECTOR", 4);
     fsi_limit = read_env_number("SPU_FSI_CAPTURE_FRAMES", 0);
+    fsi_prefill = read_env_number("SPU_FSI_PREFILL_WORDS", fsi_capacity);
+    if (!fsi_prefill || fsi_prefill > fsi_capacity || fsi_prefill % fsi_channels)
+        return -1;
     mailbox_irq = read_env_number("SPU_MAILBOX_IRQ", 0);
+    dma_enabled = read_env_number("SPU_DMA", 0);
+    fsi_speaker = read_env_number("SPU_FSI_A_SPEAKER", 0);
+    fsi_register_irq = read_env_number("SPU_FSI_REGISTER_IRQ", 0);
+    if (fsi_speaker && (fsi_channels > 2 || fsi_threshold >= fsi_capacity / fsi_channels))
+        return -1;
     if (!fsi_rate || fsi_hz < fsi_rate || fsi_bit >= 24 || !fsi_vector || fsi_vector > 7)
         return -1;
     for (unsigned j = 0; j < 2; j++) {

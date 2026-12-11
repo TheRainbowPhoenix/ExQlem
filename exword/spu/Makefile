@@ -7,28 +7,30 @@ GLIB_CFLAGS = $(shell pkg-config --cflags glib-2.0)
 GLIB_LIBS = $(shell pkg-config --libs glib-2.0)
 PYTHON ?= python3
 CLANG_FORMAT ?= clang-format-18
-C_SOURCES = native_core.c native_core.h spu_plugin.c tools/spu_run.c tests/bench_core.c
+C_SOURCES = native_core.c native_core.h spu_dma.c spu_dma.h spu_plugin.c tools/spu_run.c tests/bench_core.c
 
 .PHONY: all core check clean format format-check
 all: core spu_plugin.so
 core: native_core.so spu-run
 
-native_core.so: native_core.c native_core.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -fPIC -shared $< -o $@
+native_core.so: native_core.c native_core.h spu_dma.c spu_dma.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -fPIC -shared native_core.c spu_dma.c -o $@
 
-spu_plugin.so: spu_plugin.c native_core.c native_core.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -fPIC -shared -I$(QEMU_INCLUDE) $(GLIB_CFLAGS) spu_plugin.c native_core.c -o $@ -pthread $(GLIB_LIBS)
+spu_plugin.so: spu_plugin.c native_core.c native_core.h spu_dma.c spu_dma.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -fPIC -shared -I$(QEMU_INCLUDE) $(GLIB_CFLAGS) spu_plugin.c native_core.c spu_dma.c -o $@ -pthread $(GLIB_LIBS)
 
-spu-run: tools/spu_run.c native_core.c native_core.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -I. tools/spu_run.c native_core.c -o $@
+spu-run: tools/spu_run.c native_core.c native_core.h spu_dma.c spu_dma.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -I. tools/spu_run.c native_core.c spu_dma.c -o $@
 
-bench-core: tests/bench_core.c native_core.c native_core.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -I. tests/bench_core.c native_core.c -o $@
+bench-core: tests/bench_core.c native_core.c native_core.h spu_dma.c spu_dma.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPTFLAGS) -I. tests/bench_core.c native_core.c spu_dma.c -o $@
 
 check: core
 	mkdir -p build/test-results
 	$(PYTHON) tests/test_native_timing.py --out build/test-results/timing.json
 	$(PYTHON) tests/test_audio_control.py --out build/test-results/audio-control.json
+	$(PYTHON) tests/test_fsi_register_irq.py --out build/test-results/fsi-register-irq.json
+	$(PYTHON) tests/test_dma.py --out build/test-results/dma.json
 	set -e; for mode in alu mac move mixed; do \
 	    $(PYTHON) tests/test_native_diff.py --mode $$mode --cases 3000 --out build/test-results/$$mode.json; \
 	done

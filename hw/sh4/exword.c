@@ -33,6 +33,7 @@
 #include "hw/block/flash.h"
 #include "qapi/visitor.h"
 #include "exword_intr.h"
+#include "exword_fsi.h"
 
 #define PCLK_HZ        33000000ULL
 /* EX-word panel (rotated, 528x320 visible at GRAM y offset 40) */
@@ -84,6 +85,9 @@ struct ExwordMachine {
     MachineState parent_obj;
     char *dump;
     char *rom;
+    char *fsi_audio_id;
+    uint64_t fsi_rate, fsi_channels;
+    ExwordFsiAudio *fsi_audio;
     char *nor_path;          /* writable CFI NOR image (persistent) */
     uint32_t nor_mb;         /* NOR size in MiB: 32 (EX-word) or 64 (fx-CP400) */
     char *fls0_path;         /* flash storage image overlaid into the NOR */
@@ -3801,6 +3805,7 @@ static void exword_reset(void *opaque)
 {
     ExwordMachine *m = opaque;
 
+    exword_fsi_audio_reset(m->fsi_audio);
     if (m->scif_tx_timer) timer_del(m->scif_tx_timer);
     m->scif_ntx=0;
     m->scif_nrx=0;
@@ -4127,8 +4132,30 @@ static void exword_init(MachineState *machine)
     qemu_console_resize(m->con, m->vw, m->vh);
     qemu_input_handler_register(NULL, &exword_input);
 
+    if (m->fsi_audio_id) {
+        if (m->cp || m->fsi_rate > 192000 || m->fsi_channels > 2) {
+            error_report("exword: invalid FSI audio board or format");
+            exit(1);
+        }
+        m->fsi_audio = exword_fsi_audio_new(m->fsi_audio_id,
+                                          m->fsi_rate ? m->fsi_rate : 16000,
+                                          m->fsi_channels ? m->fsi_channels : 2,
+                                          &error_fatal);
+    }
+
     qemu_register_reset(exword_reset, m);
     exword_reset(m);
+}
+
+static char *exword_get_fsi_audio(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->fsi_audio_id);
+}
+
+static void exword_set_fsi_audio(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->fsi_audio_id);
+    EXWORD_MACHINE(obj)->fsi_audio_id = g_strdup(v);
 }
 
 static char *exword_get_dump(Object *obj, Error **errp)
@@ -4246,7 +4273,9 @@ static void exword_get_u(Object *obj, Visitor *v, const char *name, void *opaque
                          Error **errp)
 {
     ExwordMachine *m = EXWORD_MACHINE(obj);
-    uint64_t val = !strcmp(name, "fls0-offset") ? m->fls0_off :
+    uint64_t val = !strcmp(name, "fsi-rate") ? m->fsi_rate :
+                   !strcmp(name, "fsi-channels") ? m->fsi_channels :
+                   !strcmp(name, "fls0-offset") ? m->fls0_off :
                    !strcmp(name, "nand-class") ? m->nand_class :
                    !strcmp(name, "nand-spb") ? m->nand_spb :
                    !strcmp(name, "nand-id") ? m->nand_id : m->nor_mb;
@@ -4263,7 +4292,11 @@ static void exword_set_u(Object *obj, Visitor *v, const char *name, void *opaque
     if (!visit_type_uint64(v, name, &val, errp)) {
         return;
     }
-    if (!strcmp(name, "fls0-offset")) {
+    if (!strcmp(name, "fsi-rate")) {
+        m->fsi_rate = val;
+    } else if (!strcmp(name, "fsi-channels")) {
+        m->fsi_channels = val;
+    } else if (!strcmp(name, "fls0-offset")) {
         m->fls0_off = val;
         m->fls0_off_set = true;
     } else if (!strcmp(name, "nand-class")) {
@@ -4298,6 +4331,14 @@ static void exword_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = mc->no_cdrom = mc->no_parallel = 1;
     object_class_property_add_str(oc, "dump", exword_get_dump, exword_set_dump);
     object_class_property_add_str(oc, "rom", exword_get_rom, exword_set_rom);
+    object_class_property_add_str(oc, "fsi-audiodev", exword_get_fsi_audio,
+                                  exword_set_fsi_audio);
+    object_class_property_set_description(oc, "fsi-audiodev",
+        "Experimental FSI-A DAC output backend (requires clocked SPU plugin)");
+    object_class_property_add(oc, "fsi-rate", "uint64", exword_get_u, exword_set_u,
+                              NULL, NULL);
+    object_class_property_add(oc, "fsi-channels", "uint64", exword_get_u, exword_set_u,
+                              NULL, NULL);
     object_class_property_add_bool(oc,"scif-strict",exword_get_scif_strict,exword_set_scif_strict);
     object_class_property_set_description(oc,"scif-strict",
         "Ignore CPU TDR writes when TE is off (disable ROM-free debug bypass)");
