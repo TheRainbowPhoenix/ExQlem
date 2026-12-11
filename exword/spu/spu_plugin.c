@@ -278,8 +278,12 @@ static void calculate_clock_rates(uint64_t *cpu, uint64_t *spu)
         mul /= 2;
     uint64_t pll = mul && frq ? 32768ull * mul * (((frq >> 24) & 63) + 1) : pll_default;
     *cpu = mul && frq ? pll >> (((frq >> 20) & 15) + 1) : cpu_default;
-    uint64_t source[] = {mul && frq ? pll / 2 : pll, pll2, 0, 0};
-    *spu = cpg[0x38 / 4] & 0x200 ? 0 : source[(clk >> 7) & 3] / ((clk & 63) + 1);
+    uint64_t alt = getenv("SPU_CLK_SRC3_HZ") ? strtoull(getenv("SPU_CLK_SRC3_HZ"), NULL, 0) : 0;
+    uint64_t source[] = {mul && frq ? pll / 2 : pll, pll2, alt, alt};
+    *spu = cpg[0x38 / 4] &
+                   (getenv("SPU_MSTP_MASK") ? strtoul(getenv("SPU_MSTP_MASK"), NULL, 0) : 0x200)
+               ? 0
+               : source[(clk >> 7) & 3] / ((clk & 63) + 1);
 }
 /* All workers are stopped before applying ordered effects to guest memory. */
 
@@ -435,11 +439,20 @@ static void observe_host_store(uint32_t a, unsigned n, unsigned v)
             return;
     }
     if (a >= CPG && a < CPG + 0x100) {
+        if (getenv("SPU_TRACE"))
+            fprintf(stderr, "SPU: store cpg+%02x = %08x\n", a - CPG, v);
         cpg[(a - CPG) / 4] = v;
         return;
     }
     unsigned i = (a >> 20) & 1, off = a & 0xfffff;
     Core *d = w[i].core;
+    if (off < 0xffc00 && off >= 0x40000 && getenv("SPU_TRACE_MEM")) {
+        static unsigned mem_logged;
+        if (mem_logged++ < 3000)
+            fprintf(stderr, "SPU: store bank%u mem+%05x = %08x\n", i, off, v);
+    }
+    if (off >= 0xffc00 && getenv("SPU_TRACE"))
+        fprintf(stderr, "SPU: store bank%u ctl+%03x = %08x\n", i, off - 0xffc00, v);
     if (off >= 0xffc00 && off < 0xffd00) {
         unsigned r = off - 0xffc00;
         if (r == 0 || r == 4 || r == 16 || r == 20)
@@ -514,8 +527,11 @@ static void on_memory_store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t a
     else if (a < 0xfe200000 || a >= 0xfe400000)
         return;
     unsigned n = 1u << qemu_plugin_mem_size_shift(info);
-    if (n > 4)
+    if (n > 4) {
+        if (getenv("SPU_TRACE_MEM"))
+            fprintf(stderr, "SPU: wide store %u bytes at %08x\n", n, a);
         return;
+    }
     qemu_plugin_mem_value v = qemu_plugin_mem_get_value(info);
     observe_host_store(a, n, n == 1 ? v.data.u8 : n == 2 ? v.data.u16 : v.data.u32);
 }
