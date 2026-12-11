@@ -7,7 +7,7 @@ GLIB_CFLAGS = $(shell pkg-config --cflags glib-2.0)
 GLIB_LIBS = $(shell pkg-config --libs glib-2.0)
 PYTHON ?= python3
 CLANG_FORMAT ?= clang-format-18
-C_SOURCES = native_core.c native_core.h spu_plugin.c tools/spu_run.c tests/bench_core.c
+C_SOURCES = native_core.c native_core.h spu_plugin.c fsi_audio.c tools/spu_run.c tests/bench_core.c
 
 .PHONY: all core check clean format format-check
 all: core spu_plugin.so

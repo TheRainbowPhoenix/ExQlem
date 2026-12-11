@@ -72,11 +72,14 @@ typedef uint64_t qemu_plugin_id_t;
  * - added qemu_plugin_write_memory_hwaddr
  * - added qemu_plugin_write_register
  * - added qemu_plugin_translate_vaddr
+ *
+ * version 6 (ExQlem extension):
+ * - added Exword FSI audio output bridge
  */
 
 extern QEMU_PLUGIN_EXPORT int qemu_plugin_version;
 
-#define QEMU_PLUGIN_VERSION 5
+#define QEMU_PLUGIN_VERSION 6
 
 /**
  * struct qemu_info_t - system information for plugins
@@ -1078,6 +1081,20 @@ qemu_plugin_write_memory_hwaddr(uint64_t addr, GByteArray *data);
  */
 QEMU_PLUGIN_API
 bool qemu_plugin_translate_vaddr(uint64_t vaddr, uint64_t *hwaddr);
+
+/**
+ * ExQlem FSI audio bridge (system mode, Exword board only).
+ * Open once during plugin installation, using a named -audiodev backend.
+ * Submit interleaved host-endian signed PCM16 frames from vCPU callbacks.
+ * The bounded queue returns the number of frames actually accepted; it never
+ * blocks waiting for the host audio backend. Reset discards queued frames.
+ */
+QEMU_PLUGIN_API
+bool qemu_plugin_exword_audio_open(const char *audiodev, unsigned rate, unsigned channels);
+QEMU_PLUGIN_API
+size_t qemu_plugin_exword_audio_submit(const int16_t *pcm, size_t frames);
+QEMU_PLUGIN_API
+void qemu_plugin_exword_audio_reset(void);
 
 /**
  * qemu_plugin_scoreboard_new() - alloc a new scoreboard

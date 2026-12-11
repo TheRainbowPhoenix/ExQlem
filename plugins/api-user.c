@@ -55,3 +55,18 @@ void qemu_plugin_update_ns(const void *handle, int64_t new_time)
 {
     qemu_log_mask(LOG_UNIMP, "user-mode can't control time");
 }
+
+/* Native Exword audio exists only in system emulation. */
+bool qemu_plugin_exword_audio_open(const char *audiodev, unsigned rate, unsigned channels)
+{
+    return false;
+}
+
+size_t qemu_plugin_exword_audio_submit(const int16_t *pcm, size_t frames)
+{
+    return 0;
+}
+
+void qemu_plugin_exword_audio_reset(void)
+{
+}

@@ -25,6 +25,7 @@ typedef struct {
     uint64_t accepted, drained, overflow, underrun, next;
     uint32_t fifo[511];
     unsigned head, tail, clocked, threshold, irq_bit, irq_vector, enabled;
+    unsigned irq_pending;
     uint32_t hz, rate, phase;
     uint64_t frames, irq_count, silent;
 } FsiTx;
@@ -298,7 +299,6 @@ static void fsi_advance(Core *d, unsigned port, uint64_t now)
                 fault_core(d, 1);
                 return;
             }
-            unsigned before = f->level / f->frame_words;
             int valid = f->level >= f->frame_words;
             for (unsigned k = 0; k < f->frame_words; k++) {
                 unsigned v = valid ? pop_fifo_word(f) : 0;
@@ -310,9 +310,8 @@ static void fsi_advance(Core *d, unsigned port, uint64_t now)
                 f->underrun += f->frame_words;
                 d->io[d->fsi_base + 2 + port * 16] |= 1;
             }
-            if (f->irq_vector && before > f->threshold &&
-                f->level / f->frame_words <= f->threshold) {
-                raise_irq(d, f->irq_bit, f->irq_vector);
+            if (f->irq_vector && !f->irq_pending && f->level / f->frame_words <= f->threshold) {
+                f->irq_pending = 1;
                 f->irq_count++;
             }
             schedule_next_frame(f);
@@ -364,6 +363,7 @@ static void io_write(Core *d, unsigned a, unsigned v)
         }
         if ((off & 15) == 1 && (v & 1)) {
             f->level = f->head = f->tail = 0;
+            f->irq_pending = 0;
             d->io[d->fsi_base + 2 + port * 16] &= ~0x11u;
             f->next = now + f->period;
             if (f->clocked) {
@@ -1803,7 +1803,21 @@ unsigned spu_run(Core *d, unsigned budget)
             if (d->fsi[j].clocked)
                 fsi_advance(d, j, d->cursor);
         if (d->stopped == 2 && d->irq_routing) {
-            uint32_t ready = d->pending_irq & ~d->io[0xff49] & ~d->io[0xff4a];
+            /*
+             * FIFO threshold events are peripheral requests, not IESETD mailbox bits.
+             * Consume one request on entry; the next sample deadline can rearm it.
+             */
+            uint32_t masked = d->io[0xff49] | d->io[0xff4a];
+            for (unsigned j = 0; j < 2; j++) {
+                FsiTx *f = &d->fsi[j];
+                if (f->irq_pending && !(masked & (1u << f->irq_bit)) &&
+                    spu_irq_wake(d, f->irq_vector) == 1) {
+                    f->irq_pending = 0;
+                    d->irq_entries++;
+                    break;
+                }
+            }
+            uint32_t ready = d->pending_irq & ~masked;
             if (ready) {
                 unsigned bit = __builtin_ctz(ready);
                 if (spu_irq_wake(d, d->irq_vectors[bit]) == 1)
@@ -1960,6 +1974,8 @@ int spu_fsi_enable(Core *d, unsigned port, int enable)
         schedule_next_frame(f);
     }
     f->enabled = !!enable;
+    if (!enable)
+        f->irq_pending = 0;
     return 0;
 }
 int spu_irq_route(Core *d, unsigned bit, unsigned vector)
@@ -1974,12 +1990,14 @@ int spu_fsi_irq(Core *d, unsigned port, unsigned threshold, unsigned bit, unsign
 {
     if (port > 1 || !d->fsi[port].clocked ||
         threshold >= d->fsi[port].capacity / d->fsi[port].frame_words ||
-        spu_irq_route(d, bit, vector))
+        bit >= 24 || !vector || vector > 7)
         return -1;
     FsiTx *f = &d->fsi[port];
     f->threshold = threshold;
     f->irq_bit = bit;
     f->irq_vector = vector;
+    f->irq_pending = 0;
+    d->irq_routing = 1;
     return 0;
 }
 uint64_t spu_irq_entries(Core *d)
