@@ -79,6 +79,8 @@ int spu_fsi_clock(Core *d, unsigned port, unsigned hz, unsigned rate);
 int spu_fsi_enable(Core *d, unsigned port, int enable);
 int spu_irq_route(Core *d, unsigned bit, unsigned vector);
 int spu_fsi_irq(Core *d, unsigned port, unsigned threshold, unsigned bit, unsigned vector);
+/* ROM-style FSI INT_ST/IEMSK/IMSK routing, separate from mailbox events. */
+int spu_fsi_register_irq(Core *d, unsigned port, unsigned threshold, unsigned vector);
 uint64_t spu_irq_entries(Core *d);
 uint64_t spu_opcode_count(Core *d, unsigned major);
 void spu_trace_opcodes(Core *d, int enabled);

@@ -1150,4 +1150,16 @@ void qemu_plugin_u64_set(qemu_plugin_u64 entry, unsigned int vcpu_index,
 QEMU_PLUGIN_API
 uint64_t qemu_plugin_u64_sum(qemu_plugin_u64 entry);
 
+/**
+ * qemu_plugin_exword_fsi_frame() - deliver one consumed 24-bit FSI-A frame
+ *
+ * ExQlem-specific bridge for the optional SPU2 controller. The board copies
+ * the frame to its native QEMU audio queue; no guest MMIO alias is involved.
+ * Returns false if the sink is unavailable, the format differs, or it is full.
+ * Called from the vCPU callback after joining the DSP workers.
+ */
+QEMU_PLUGIN_API
+bool qemu_plugin_exword_fsi_frame(unsigned rate, unsigned channels,
+                                  const uint32_t *samples);
+
 #endif /* QEMU_QEMU_PLUGIN_H */

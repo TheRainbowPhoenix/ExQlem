@@ -4,6 +4,7 @@
  * not the unrelated PS2 SPU2-X audio ISA. Unsupported encodings fail closed.
  */
 #include "native_core.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
@@ -25,6 +26,7 @@ typedef struct {
     uint64_t accepted, drained, overflow, underrun, next;
     uint32_t fifo[511];
     unsigned head, tail, clocked, threshold, irq_bit, irq_vector, enabled;
+    bool register_irq;
     uint32_t hz, rate, phase;
     uint64_t frames, irq_count, silent;
 } FsiTx;
@@ -271,6 +273,25 @@ static void raise_irq(Core *d, unsigned bit, unsigned vector)
         d->io[0xff4b] = d->io[0xff4c] = d->pending_irq;
     }
 }
+/* The FSI interrupt controller is separate from the DSP mailbox events.
+ * INT_ST is write-zero-to-clear; both masks must enable the port. */
+static bool fsi_register_irq_mode(Core *d)
+{
+    return d->fsi[0].register_irq || d->fsi[1].register_irq;
+}
+
+static unsigned fsi_pending_vector(Core *d)
+{
+    unsigned base = d->fsi_base;
+    unsigned pending = d->io[base + 0x80] & d->io[base + 0x81] & d->io[base + 0x82];
+    for (unsigned port = 0; port < 2; port++) {
+        FsiTx *f = &d->fsi[port];
+        if (f->register_irq && (pending & (1u << (port * 8))))
+            return f->irq_vector;
+    }
+    return 0;
+}
+
 static void schedule_next_frame(FsiTx *f)
 {
     uint64_t p = (uint64_t)f->phase + f->hz;
@@ -312,7 +333,10 @@ static void fsi_advance(Core *d, unsigned port, uint64_t now)
             }
             if (f->irq_vector && before > f->threshold &&
                 f->level / f->frame_words <= f->threshold) {
-                raise_irq(d, f->irq_bit, f->irq_vector);
+                if (f->register_irq)
+                    d->io[d->fsi_base + 0x80] |= 1u << (port * 8);
+                else
+                    raise_irq(d, f->irq_bit, f->irq_vector);
                 f->irq_count++;
             }
             schedule_next_frame(f);
@@ -336,7 +360,12 @@ static uint32_t fsi_status(Core *d, unsigned port)
     FsiTx *f = &d->fsi[port];
     unsigned a = d->fsi_base + 2 + port * 16;
     fsi_advance(d, port, (uint64_t)(d->cursor + d->offset));
-    return (d->io[a] & ~0x1ff00u) | ((f->level / f->frame_words) << 8);
+    uint32_t status = (d->io[a] & ~0x1ff00u) | ((f->level / f->frame_words) << 8);
+    /* Observed TX status bit 21 in a live Exword beep dump. The full
+     * upper status field's truth table still needs hardware measurement. */
+    if (f->register_irq)
+        status = (status & ~0x300000u) | (f->level ? 0x200000u : 0);
+    return status;
 }
 static uint32_t io_read(Core *d, unsigned a)
 {
@@ -355,6 +384,13 @@ static void io_write(Core *d, unsigned a, unsigned v)
 
     unsigned off = a - d->fsi_base, port = (off >> 4) & 1;
     FsiTx *f = &d->fsi[port];
+    if (fsi_register_irq_mode(d) && off >= 0x80 && off <= 0x82) {
+        if (off == 0x80)
+            d->io[a] &= v & 0x1111u;
+        else
+            d->io[a] = v & 0x1111u;
+        return;
+    }
     if (f->capacity && (off == 1 || off == 17 || off == 2 || off == 18 || off == 9 || off == 25)) {
         uint64_t now = (uint64_t)(d->cursor + d->offset);
         fsi_advance(d, port, now);
@@ -1737,6 +1773,8 @@ void spu_set(Core *d, unsigned sp, unsigned a, unsigned v)
         } else if (d->irq_routing && a == 0xff4c) {
             d->pending_irq &= v;
             d->io[0xff4b] = d->io[0xff4c] = d->pending_irq;
+        } else if (fsi_register_irq_mode(d) && a >= d->fsi_base + 0x80 && a <= d->fsi_base + 0x82) {
+            io_write(d, a, v);
         } else
             d->io[a] = v & M24;
     }
@@ -1807,6 +1845,10 @@ unsigned spu_run(Core *d, unsigned budget)
             if (ready) {
                 unsigned bit = __builtin_ctz(ready);
                 if (spu_irq_wake(d, d->irq_vectors[bit]) == 1)
+                    d->irq_entries++;
+            } else {
+                unsigned vector = fsi_pending_vector(d);
+                if (vector && spu_irq_wake(d, vector) == 1)
                     d->irq_entries++;
             }
         }
@@ -1980,6 +2022,18 @@ int spu_fsi_irq(Core *d, unsigned port, unsigned threshold, unsigned bit, unsign
     f->threshold = threshold;
     f->irq_bit = bit;
     f->irq_vector = vector;
+    return 0;
+}
+int spu_fsi_register_irq(Core *d, unsigned port, unsigned threshold, unsigned vector)
+{
+    if (port > 1 || !d->fsi[port].clocked ||
+        threshold >= d->fsi[port].capacity / d->fsi[port].frame_words || !vector || vector > 7)
+        return -1;
+    FsiTx *f = &d->fsi[port];
+    f->threshold = threshold;
+    f->irq_vector = vector;
+    f->register_irq = true;
+    d->irq_routing = 1;
     return 0;
 }
 uint64_t spu_irq_entries(Core *d)
