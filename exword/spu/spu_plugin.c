@@ -26,6 +26,10 @@ static FILE *fsi_raw[2], *fsi_dac[2];
 static unsigned fsi_rate, fsi_hz, fsi_threshold = 32, fsi_bit = 0, fsi_vector = 4;
 static uint64_t fsi_limit, fsi_written[2], fsi_captured_silent[2];
 static bool fsi_started[2];
+static const char *fsi_audio;
+static uint64_t audio_limit, audio_frames, audio_dropped;
+static unsigned audio_buffered;
+static int16_t audio_buffer[256 * 2];
 static unsigned mailbox_irq;
 static GByteArray *buf, *write_buf;
 typedef struct {
@@ -37,6 +41,18 @@ typedef struct {
     uint64_t rem, requested;
 } Worker;
 static Worker w[2];
+
+static bool fsi_clocked_port(unsigned port)
+{
+    return fsi_dac[port] || (port == 0 && fsi_audio);
+}
+
+static bool fsi_active_port(unsigned port)
+{
+    return fsi_raw[port] || fsi_clocked_port(port);
+}
+
+static void calculate_clock_rates(uint64_t *cpu, uint64_t *spu);
 /* Physical memory access is confined to the SH4 callback thread. */
 
 static uint32_t read_big_endian(const unsigned char *p, unsigned n)
@@ -153,7 +169,7 @@ static void reset_core(unsigned i)
     if (w[i].core) {
         if (i == fsi_core)
             for (unsigned j = 0; j < 2; j++)
-                if (fsi_raw[j] || fsi_dac[j]) {
+                if (fsi_active_port(j)) {
                     fprintf(stderr,
                             "SPU: FSI%u accepted=%" PRIu64 " drained=%" PRIu64 " overflow=%" PRIu64
                             " underrun=%" PRIu64 " queued=%" PRIu64 "\n",
@@ -175,6 +191,10 @@ static void reset_core(unsigned i)
                     }
                     fsi_started[j] = false;
                 }
+        if (i == fsi_core && fsi_audio) {
+            qemu_plugin_exword_audio_reset();
+            audio_buffered = 0;
+        }
         spu_free(w[i].core);
     }
     w[i].core = NULL;
@@ -233,12 +253,20 @@ static void start_core(unsigned i)
     if (i == fsi_core) {
         spu_fsi_map(d, fsi_base);
         for (unsigned j = 0; j < 2; j++)
-            if (fsi_raw[j] || fsi_dac[j]) {
+            if (fsi_active_port(j)) {
                 spu_fsi_config(d, j, fsi_capacity, fsi_period);
                 spu_fsi_frame_words(d, j, fsi_channels);
-                if (fsi_dac[j]) {
-                    spu_fsi_clock(d, j, fsi_hz, fsi_rate);
-                    spu_fsi_irq(d, j, fsi_threshold, fsi_bit, fsi_vector);
+                if (fsi_clocked_port(j)) {
+                    uint64_t cpu, dsp;
+                    calculate_clock_rates(&cpu, &dsp);
+                    unsigned hz = fsi_hz ? fsi_hz : dsp;
+                    if (spu_fsi_clock(d, j, hz, fsi_rate) ||
+                        spu_fsi_irq(d, j, fsi_threshold, fsi_bit, fsi_vector)) {
+                        fprintf(stderr, "SPU: invalid FSI clock or IRQ configuration\n");
+                        spu_free(d);
+                        failed = true;
+                        return;
+                    }
                 }
             }
     }
@@ -257,6 +285,34 @@ static void calculate_clock_rates(uint64_t *cpu, uint64_t *spu)
     uint64_t source[] = {mul && frq ? pll / 2 : pll, pll2, 0, 0};
     *spu = cpg[0x38 / 4] & 0x200 ? 0 : source[(clk >> 7) & 3] / ((clk & 63) + 1);
 }
+/* Batch complete native frames without involving the audio subsystem directly. */
+static void flush_audio_frames(void)
+{
+    if (!audio_buffered)
+        return;
+    size_t accepted = qemu_plugin_exword_audio_submit(audio_buffer, audio_buffered);
+    audio_dropped += audio_buffered - accepted;
+    audio_buffered = 0;
+}
+
+static void stage_audio_word(const Effect *e)
+{
+    if (!fsi_audio || e->addr || (audio_limit && audio_frames >= audio_limit))
+        return;
+    unsigned channel = e->aux & 0xff;
+    if (channel >= fsi_channels) {
+        failed = true;
+        return;
+    }
+    /* Preserve signed high 16 bits of the original 24-bit FSI payload. */
+    audio_buffer[audio_buffered * fsi_channels + channel] = (int16_t)(e->value >> 8);
+    if (channel + 1 == fsi_channels) {
+        audio_frames++;
+        if (++audio_buffered == 256)
+            flush_audio_frames();
+    }
+}
+
 /* All workers are stopped before applying ordered effects to guest memory. */
 
 static void flush_core_effects(unsigned i)
@@ -283,6 +339,8 @@ static void flush_core_effects(unsigned i)
                 }
             }
         } else if (e->sp == SPU_FSI_DAC) {
+            if (i == fsi_core)
+                stage_audio_word(e);
             if (i == fsi_core && a < 2 && fsi_dac[a] &&
                 (!fsi_limit || fsi_written[a] < fsi_limit * fsi_channels)) {
                 unsigned char b[3] = {v >> 16, v >> 8, v};
@@ -300,6 +358,8 @@ static void flush_core_effects(unsigned i)
                 write_physical_word(host_io_address(i, r), 4, spu_get(d, SPU_IO, r));
         }
     }
+    if (i == fsi_core)
+        flush_audio_frames();
 }
 static bool core_can_run(unsigned i)
 {
@@ -308,7 +368,7 @@ static bool core_can_run(unsigned i)
         return false;
     return !spu_stat(d, SPU_STOP) ||
            (spu_stat(d, SPU_STOP) == 2 &&
-            (mailbox_irq || (i == fsi_core && (fsi_dac[0] || fsi_dac[1])))) ||
+            (mailbox_irq || (i == fsi_core && (fsi_clocked_port(0) || fsi_clocked_port(1))))) ||
            (i == fsi_core && (fsi_started[0] || fsi_started[1]));
 }
 static void grant_dsp_cycles(uint64_t n)
@@ -351,14 +411,17 @@ static void grant_dsp_cycles(uint64_t n)
                 Core *d = w[i].core;
                 if (i == fsi_core)
                     for (unsigned j = 0; j < 2; j++)
-                        if (fsi_dac[j]) {
-                            if (!fsi_started[j] && spu_fsi_stat(d, j, 0) >= fsi_capacity) {
+                        if (fsi_clocked_port(j)) {
+                            uint64_t queued = spu_fsi_stat(d, j, 0);
+                            if (!fsi_started[j] &&
+                                (queued >= fsi_capacity ||
+                                 (queued >= fsi_channels && spu_stat(d, SPU_STOP)))) {
                                 spu_fsi_enable(d, j, 1);
                                 fsi_started[j] = true;
                             }
-                            if (fsi_written[j] && fsi_written[j] % 1024 < 256)
+                            if (fsi_dac[j] && fsi_written[j] && fsi_written[j] % 1024 < 256)
                                 fflush(fsi_dac[j]);
-                            if (fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
+                            if (fsi_dac[j] && fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
                                 fflush(fsi_dac[j]);
                             }
                         }
@@ -492,6 +555,9 @@ static void shutdown_plugin(qemu_plugin_id_t id, void *opaque)
         if (fsi_dac[j])
             fclose(fsi_dac[j]);
     }
+    if (fsi_audio)
+        fprintf(stderr, "SPU: native audio frames=%" PRIu64 " dropped=%" PRIu64 "\n",
+                audio_frames, audio_dropped);
     g_byte_array_unref(buf);
     g_byte_array_unref(write_buf);
 }
@@ -534,13 +600,16 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     if (!quantum || quantum > 65536 || !worker_quantum || worker_quantum > 65536 || !latency ||
         latency > 65536 || !cpu_default)
         return -1;
+    fsi_audio = getenv("SPU_FSI_AUDIO");
+    audio_limit = read_env_number("SPU_FSI_AUDIO_FRAMES", 0);
     fsi_core = read_env_number("SPU_FSI_CORE", 1);
     fsi_capacity = read_env_number("SPU_FSI_CAPACITY", 256);
     fsi_period = read_env_number("SPU_FSI_PERIOD", 0);
     fsi_base = read_env_number("SPU_FSI_BASE", 0);
-    fsi_channels = read_env_number("SPU_FSI_CHANNELS", 1);
+    fsi_channels = read_env_number("SPU_FSI_CHANNELS", fsi_audio ? 2 : 1);
     if (!fsi_channels || fsi_channels > 8 || fsi_capacity % fsi_channels || fsi_core > 1 ||
-        !fsi_capacity || fsi_capacity > 511 || fsi_base > 0xfec0 || (fsi_base & 15))
+        !fsi_capacity || fsi_capacity > 511 || fsi_base > 0xfec0 || (fsi_base & 15) ||
+        (fsi_audio && fsi_channels > 2))
         return -1;
     for (unsigned j = 0; j < 2; j++) {
         const char *path = getenv(j ? "SPU_FSI_B_RAW" : "SPU_FSI_A_RAW");
@@ -551,20 +620,26 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
             return -1;
         }
     }
-    fsi_rate = read_env_number("SPU_FSI_RATE", 8000);
-    fsi_hz = read_env_number("SPU_FSI_CLOCK_HZ", 29491200);
+    fsi_rate = read_env_number("SPU_FSI_RATE", fsi_audio ? 16000 : 8000);
+    fsi_hz = read_env_number("SPU_FSI_CLOCK_HZ", fsi_audio ? 0 : 29491200);
     fsi_threshold = read_env_number("SPU_FSI_THRESHOLD", 32);
     fsi_bit = read_env_number("SPU_FSI_IRQ_BIT", 0);
-    fsi_vector = read_env_number("SPU_FSI_IRQ_VECTOR", 4);
+    fsi_vector = read_env_number("SPU_FSI_IRQ_VECTOR", fsi_audio ? 1 : 4);
     fsi_limit = read_env_number("SPU_FSI_CAPTURE_FRAMES", 0);
-    mailbox_irq = read_env_number("SPU_MAILBOX_IRQ", 0);
-    if (!fsi_rate || fsi_hz < fsi_rate || fsi_bit >= 24 || !fsi_vector || fsi_vector > 7)
+    mailbox_irq = read_env_number("SPU_MAILBOX_IRQ", fsi_audio ? 1 : 0);
+    if (!fsi_rate || (fsi_hz && fsi_hz < fsi_rate) || fsi_bit >= 24 || !fsi_vector ||
+        fsi_vector > 7)
         return -1;
     for (unsigned j = 0; j < 2; j++) {
         const char *path = getenv(j ? "SPU_FSI_B_DAC" : "SPU_FSI_A_DAC");
         if (path &&
             (fsi_threshold >= fsi_capacity / fsi_channels || !(fsi_dac[j] = fopen(path, "wb"))))
             return -1;
+    }
+    if (fsi_audio && (fsi_threshold >= fsi_capacity / fsi_channels ||
+                      !qemu_plugin_exword_audio_open(fsi_audio, fsi_rate, fsi_channels))) {
+        fprintf(stderr, "SPU: unable to open Exword native FSI audio backend '%s'\n", fsi_audio);
+        return -1;
     }
     buf = g_byte_array_new();
     write_buf = g_byte_array_new();
