@@ -89,8 +89,7 @@ static unsigned is_mapped_io(unsigned a)
 static bool is_fsi_io(unsigned a)
 {
     unsigned off = a - fsi_base;
-    return off <= 0x0b || (off >= 0x10 && off <= 0x1b) ||
-           (off >= 0x80 && off <= 0x86);
+    return off <= 0x0b || (off >= 0x10 && off <= 0x1b) || (off >= 0x80 && off <= 0x86);
 }
 static uint32_t host_io_address(unsigned i, unsigned a)
 {
@@ -261,8 +260,7 @@ static void start_core(unsigned i)
     }
     if (i == fsi_core && fsi_register_irq) {
         for (unsigned off = 0; off <= 0x86; off++) {
-            if (is_fsi_io(fsi_base + off) && off != 2 && off != 18 &&
-                off != 9 && off != 25)
+            if (is_fsi_io(fsi_base + off) && off != 2 && off != 18 && off != 9 && off != 25)
                 spu_set(d, SPU_IO, fsi_base + off, read_physical_word(FSI + 4 * off, 4));
         }
     }
@@ -342,8 +340,7 @@ static void flush_core_effects(unsigned i)
         /* Publish hardware-produced FIFO occupancy and pending bits to SH4. */
         const unsigned status[] = {2, 18, 0x80, 0x81, 0x82};
         for (unsigned k = 0; k < sizeof(status) / sizeof(status[0]); k++)
-            write_physical_word(FSI + 4 * status[k], 4,
-                                spu_get(d, SPU_IO, fsi_base + status[k]));
+            write_physical_word(FSI + 4 * status[k], 4, spu_get(d, SPU_IO, fsi_base + status[k]));
     }
 }
 static bool core_can_run(unsigned i)
@@ -405,7 +402,8 @@ static void grant_dsp_cycles(uint64_t n)
                             }
                             if (fsi_dac[j] && fsi_written[j] && fsi_written[j] % 1024 < 256)
                                 fflush(fsi_dac[j]);
-                            if (fsi_dac[j] && fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
+                            if (fsi_dac[j] && fsi_limit &&
+                                fsi_written[j] >= fsi_limit * fsi_channels) {
                                 fflush(fsi_dac[j]);
                             }
                         }
