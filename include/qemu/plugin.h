@@ -46,6 +46,11 @@ get_plugin_meminfo_rw(qemu_plugin_meminfo_t i)
 #ifdef CONFIG_PLUGIN
 extern QemuOptsList qemu_plugin_opts;
 
+/* Temporary ExQlem SPU2 plugin -> board audio bridge. Register at board init. */
+typedef bool (*QemuPluginExwordFsiSink)(void *opaque, unsigned rate,
+                                       unsigned channels, const uint32_t *samples);
+void qemu_plugin_set_exword_fsi_sink(QemuPluginExwordFsiSink sink, void *opaque);
+
 static inline void qemu_plugin_add_opts(void)
 {
     qemu_add_opts(&qemu_plugin_opts);

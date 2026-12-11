@@ -33,6 +33,8 @@
 #include "hw/block/flash.h"
 #include "qapi/visitor.h"
 #include "exword_intr.h"
+#include "audio/audio.h"
+#include "qemu/plugin.h"
 
 #define PCLK_HZ        33000000ULL
 /* EX-word panel (rotated, 528x320 visible at GRAM y offset 40) */
@@ -47,6 +49,7 @@
 #define CP_VW          320
 #define CP_VH          528
 #define I2C_UNIT_NS    80
+#define FSI_AUDIO_QUEUE_FRAMES 32768
 
 #define TYPE_EXWORD_MACHINE MACHINE_TYPE_NAME("exword")
 #define TYPE_CLASSPAD_MACHINE MACHINE_TYPE_NAME("classpad")
@@ -90,6 +93,13 @@ struct ExwordMachine {
     bool fls0_off_set;
     uint64_t fls0_off;       /* chip offset of the overlay (Fugue: 0x1A20000) */
     bool cp;                 /* classpad (fx-CP400 / ClassPad II) board profile */
+    char *fsi_audiodev;
+    uint64_t fsi_sample_rate;
+    QEMUSoundCard fsi_card;
+    SWVoiceOut *fsi_voice;
+    GMutex fsi_lock;
+    uint32_t *fsi_pcm;
+    unsigned fsi_head, fsi_count;
     uint64_t vram_addr;      /* classpad: scan out RGB565-BE VRAM from here (0 = off) */
     int gw, gh, vx, vy, vw, vh;   /* LCD RAM size and visible window */
     bool rot;                /* EX-word: panel shown rotated 180 degrees */
@@ -3797,10 +3807,98 @@ static uint64_t exword_elf_xlate(void *opaque, uint64_t addr)
     return addr & 0x1fffffff;
 }
 
+/* FSI-A sample delivery. The producer is the SH4 vCPU callback; the
+ * consumer is QEMU's audio callback. Only the latter invokes AUD_write().
+ * Samples remain in a bounded queue until the selected backend accepts them. */
+#ifdef CONFIG_PLUGIN
+static bool exword_fsi_enqueue(void *opaque, unsigned rate, unsigned channels,
+                               const uint32_t *samples)
+{
+    ExwordMachine *m = opaque;
+    if (rate != m->fsi_sample_rate || channels != 2)
+        return false;
+
+    g_mutex_lock(&m->fsi_lock);
+    if (m->fsi_count == FSI_AUDIO_QUEUE_FRAMES) {
+        g_mutex_unlock(&m->fsi_lock);
+        return false;
+    }
+    unsigned tail = (m->fsi_head + m->fsi_count) % FSI_AUDIO_QUEUE_FRAMES;
+    /* 24-bit signed PCM -> signed 32-bit PCM, preserving all sample bits. */
+    m->fsi_pcm[2 * tail] = (samples[0] & 0xffffffu) << 8;
+    m->fsi_pcm[2 * tail + 1] = (samples[1] & 0xffffffu) << 8;
+    m->fsi_count++;
+    g_mutex_unlock(&m->fsi_lock);
+    return true;
+}
+
+static void exword_fsi_audio_callback(void *opaque, int avail)
+{
+    ExwordMachine *m = opaque;
+    const unsigned frame_bytes = 2 * sizeof(*m->fsi_pcm);
+    g_mutex_lock(&m->fsi_lock);
+    while (avail >= frame_bytes && m->fsi_count) {
+        unsigned frames = MIN(m->fsi_count, FSI_AUDIO_QUEUE_FRAMES - m->fsi_head);
+        frames = MIN(frames, avail / frame_bytes);
+        size_t written = AUD_write(m->fsi_voice, m->fsi_pcm + 2 * m->fsi_head,
+                                   frames * frame_bytes);
+        unsigned consumed = written / frame_bytes;
+        if (!consumed)
+            break;
+        m->fsi_head = (m->fsi_head + consumed) % FSI_AUDIO_QUEUE_FRAMES;
+        m->fsi_count -= consumed;
+        avail -= consumed * frame_bytes;
+    }
+    g_mutex_unlock(&m->fsi_lock);
+}
+#endif
+
+static void exword_fsi_audio_init(ExwordMachine *m)
+{
+    if (!m->fsi_audiodev)
+        return;
+#ifdef CONFIG_PLUGIN
+    if (m->cp || m->fsi_sample_rate > 192000 ||
+        (m->fsi_sample_rate && m->fsi_sample_rate < 8000)) {
+        error_report("exword: invalid FSI audio board or rate");
+        exit(1);
+    }
+    if (!m->fsi_sample_rate)
+        m->fsi_sample_rate = 16000;
+    m->fsi_card.state = audio_state_by_name(m->fsi_audiodev, &error_fatal);
+    if (!AUD_register_card("Exword FSI-A", &m->fsi_card, &error_fatal))
+        exit(1);
+    audsettings settings = {
+        .freq = m->fsi_sample_rate,
+        .nchannels = 2,
+        .fmt = AUDIO_FORMAT_S32,
+        .endianness = AUDIO_HOST_ENDIANNESS,
+    };
+    g_mutex_init(&m->fsi_lock);
+    m->fsi_pcm = g_new0(uint32_t, FSI_AUDIO_QUEUE_FRAMES * 2);
+    m->fsi_voice = AUD_open_out(&m->fsi_card, NULL, "FSI-A", m,
+                                exword_fsi_audio_callback, &settings);
+    if (!m->fsi_voice) {
+        error_report("exword: cannot open FSI audio voice");
+        exit(1);
+    }
+    qemu_plugin_set_exword_fsi_sink(exword_fsi_enqueue, m);
+    AUD_set_active_out(m->fsi_voice, 1);
+#else
+    error_report("exword: FSI audio requires the SPU2 plugin build");
+    exit(1);
+#endif
+}
+
 static void exword_reset(void *opaque)
 {
     ExwordMachine *m = opaque;
 
+    if (m->fsi_pcm) {
+        g_mutex_lock(&m->fsi_lock);
+        m->fsi_head = m->fsi_count = 0;
+        g_mutex_unlock(&m->fsi_lock);
+    }
     if (m->scif_tx_timer) timer_del(m->scif_tx_timer);
     m->scif_ntx=0;
     m->scif_nrx=0;
@@ -4127,6 +4225,7 @@ static void exword_init(MachineState *machine)
     qemu_console_resize(m->con, m->vw, m->vh);
     qemu_input_handler_register(NULL, &exword_input);
 
+    exword_fsi_audio_init(m);
     qemu_register_reset(exword_reset, m);
     exword_reset(m);
 }
@@ -4286,6 +4385,31 @@ static void exword_set_scif_strict(Object *obj, bool v, Error **errp)
     EXWORD_MACHINE(obj)->scif_strict=v;
 }
 
+static char *exword_get_fsi_audiodev(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->fsi_audiodev);
+}
+
+static void exword_set_fsi_audiodev(Object *obj, const char *value, Error **errp)
+{
+    ExwordMachine *m = EXWORD_MACHINE(obj);
+    g_free(m->fsi_audiodev);
+    m->fsi_audiodev = g_strdup(value);
+}
+
+static void exword_get_fsi_rate(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    uint64_t rate = EXWORD_MACHINE(obj)->fsi_sample_rate;
+    visit_type_uint64(v, name, &rate, errp);
+}
+
+static void exword_set_fsi_rate(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    visit_type_uint64(v, name, &EXWORD_MACHINE(obj)->fsi_sample_rate, errp);
+}
+
 static void exword_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -4298,6 +4422,12 @@ static void exword_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = mc->no_cdrom = mc->no_parallel = 1;
     object_class_property_add_str(oc, "dump", exword_get_dump, exword_set_dump);
     object_class_property_add_str(oc, "rom", exword_get_rom, exword_set_rom);
+    object_class_property_add_str(oc, "fsi-audiodev", exword_get_fsi_audiodev,
+                                  exword_set_fsi_audiodev);
+    object_class_property_set_description(oc, "fsi-audiodev",
+        "QEMU audiodev ID for Exword FSI-A playback (requires SPU2 plugin)");
+    object_class_property_add(oc, "fsi-sample-rate", "uint64", exword_get_fsi_rate,
+                              exword_set_fsi_rate, NULL, NULL);
     object_class_property_add_bool(oc,"scif-strict",exword_get_scif_strict,exword_set_scif_strict);
     object_class_property_set_description(oc,"scif-strict",
         "Ignore CPU TDR writes when TE is off (disable ROM-free debug bypass)");

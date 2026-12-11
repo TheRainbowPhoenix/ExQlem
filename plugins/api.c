@@ -48,6 +48,23 @@
 #include "disas/disas.h"
 #include "plugin.h"
 
+/* ExQlem-specific bridge. Only the board owns the native audio voice. */
+static QemuPluginExwordFsiSink exword_fsi_sink;
+static void *exword_fsi_opaque;
+
+void qemu_plugin_set_exword_fsi_sink(QemuPluginExwordFsiSink sink, void *opaque)
+{
+    exword_fsi_sink = sink;
+    exword_fsi_opaque = opaque;
+}
+
+bool qemu_plugin_exword_fsi_frame(unsigned rate, unsigned channels,
+                                  const uint32_t *samples)
+{
+    return exword_fsi_sink && samples &&
+           exword_fsi_sink(exword_fsi_opaque, rate, channels, samples);
+}
+
 /* Uninstall and Reset handlers */
 
 void qemu_plugin_uninstall(qemu_plugin_id_t id, qemu_plugin_simple_cb_t cb)

@@ -25,7 +25,14 @@ static unsigned fsi_core = 1, fsi_capacity = 256, fsi_period = 0, fsi_base = 0, 
 static FILE *fsi_raw[2], *fsi_dac[2];
 static unsigned fsi_rate, fsi_hz, fsi_threshold = 32, fsi_bit = 0, fsi_vector = 4;
 static uint64_t fsi_limit, fsi_written[2], fsi_captured_silent[2];
-static bool fsi_started[2];
+static bool fsi_started[2], fsi_native, fsi_register_irq;
+static uint32_t fsi_frame[8];
+static uint64_t fsi_native_frames, fsi_native_rejected;
+
+static bool fsi_clocked_port(unsigned port)
+{
+    return fsi_dac[port] || (fsi_native && port == 0);
+}
 static unsigned mailbox_irq;
 static GByteArray *buf, *write_buf;
 typedef struct {
@@ -153,7 +160,7 @@ static void reset_core(unsigned i)
     if (w[i].core) {
         if (i == fsi_core)
             for (unsigned j = 0; j < 2; j++)
-                if (fsi_raw[j] || fsi_dac[j]) {
+                if (fsi_raw[j] || fsi_clocked_port(j)) {
                     fprintf(stderr,
                             "SPU: FSI%u accepted=%" PRIu64 " drained=%" PRIu64 " overflow=%" PRIu64
                             " underrun=%" PRIu64 " queued=%" PRIu64 "\n",
@@ -233,12 +240,15 @@ static void start_core(unsigned i)
     if (i == fsi_core) {
         spu_fsi_map(d, fsi_base);
         for (unsigned j = 0; j < 2; j++)
-            if (fsi_raw[j] || fsi_dac[j]) {
+            if (fsi_raw[j] || fsi_clocked_port(j)) {
                 spu_fsi_config(d, j, fsi_capacity, fsi_period);
                 spu_fsi_frame_words(d, j, fsi_channels);
-                if (fsi_dac[j]) {
+                if (fsi_clocked_port(j)) {
                     spu_fsi_clock(d, j, fsi_hz, fsi_rate);
-                    spu_fsi_irq(d, j, fsi_threshold, fsi_bit, fsi_vector);
+                    if (fsi_register_irq)
+                        spu_fsi_register_irq(d, j, fsi_threshold, fsi_vector);
+                    else
+                        spu_fsi_irq(d, j, fsi_threshold, fsi_bit, fsi_vector);
                 }
             }
     }
@@ -283,6 +293,18 @@ static void flush_core_effects(unsigned i)
                 }
             }
         } else if (e->sp == SPU_FSI_DAC) {
+            if (i == fsi_core && a == 0 && fsi_native) {
+                unsigned channel = e->aux & 0xff;
+                if (channel < fsi_channels) {
+                    fsi_frame[channel] = v;
+                    if (channel + 1 == fsi_channels) {
+                        if (qemu_plugin_exword_fsi_frame(fsi_rate, fsi_channels, fsi_frame))
+                            fsi_native_frames++;
+                        else
+                            fsi_native_rejected++;
+                    }
+                }
+            }
             if (i == fsi_core && a < 2 && fsi_dac[a] &&
                 (!fsi_limit || fsi_written[a] < fsi_limit * fsi_channels)) {
                 unsigned char b[3] = {v >> 16, v >> 8, v};
@@ -308,7 +330,7 @@ static bool core_can_run(unsigned i)
         return false;
     return !spu_stat(d, SPU_STOP) ||
            (spu_stat(d, SPU_STOP) == 2 &&
-            (mailbox_irq || (i == fsi_core && (fsi_dac[0] || fsi_dac[1])))) ||
+            (mailbox_irq || (i == fsi_core && (fsi_clocked_port(0) || fsi_clocked_port(1))))) ||
            (i == fsi_core && (fsi_started[0] || fsi_started[1]));
 }
 static void grant_dsp_cycles(uint64_t n)
@@ -351,14 +373,16 @@ static void grant_dsp_cycles(uint64_t n)
                 Core *d = w[i].core;
                 if (i == fsi_core)
                     for (unsigned j = 0; j < 2; j++)
-                        if (fsi_dac[j]) {
-                            if (!fsi_started[j] && spu_fsi_stat(d, j, 0) >= fsi_capacity) {
+                        if (fsi_clocked_port(j)) {
+                            unsigned prefill = fsi_register_irq ? (fsi_threshold + 1) * fsi_channels
+                                                                : fsi_capacity;
+                            if (!fsi_started[j] && spu_fsi_stat(d, j, 0) >= prefill) {
                                 spu_fsi_enable(d, j, 1);
                                 fsi_started[j] = true;
                             }
-                            if (fsi_written[j] && fsi_written[j] % 1024 < 256)
+                            if (fsi_dac[j] && fsi_written[j] && fsi_written[j] % 1024 < 256)
                                 fflush(fsi_dac[j]);
-                            if (fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
+                            if (fsi_dac[j] && fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
                                 fflush(fsi_dac[j]);
                             }
                         }
@@ -492,6 +516,9 @@ static void shutdown_plugin(qemu_plugin_id_t id, void *opaque)
         if (fsi_dac[j])
             fclose(fsi_dac[j]);
     }
+    if (fsi_native)
+        fprintf(stderr, "SPU: native FSI frames=%" PRIu64 " rejected=%" PRIu64 "\n",
+                fsi_native_frames, fsi_native_rejected);
     g_byte_array_unref(buf);
     g_byte_array_unref(write_buf);
 }
@@ -551,14 +578,17 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
             return -1;
         }
     }
-    fsi_rate = read_env_number("SPU_FSI_RATE", 8000);
+    fsi_native = read_env_number("SPU_FSI_NATIVE", 0) != 0;
+    fsi_register_irq = read_env_number("SPU_FSI_REGISTER_IRQ", fsi_native) != 0;
+    fsi_rate = read_env_number("SPU_FSI_RATE", fsi_native ? 16000 : 8000);
     fsi_hz = read_env_number("SPU_FSI_CLOCK_HZ", 29491200);
     fsi_threshold = read_env_number("SPU_FSI_THRESHOLD", 32);
     fsi_bit = read_env_number("SPU_FSI_IRQ_BIT", 0);
-    fsi_vector = read_env_number("SPU_FSI_IRQ_VECTOR", 4);
+    fsi_vector = read_env_number("SPU_FSI_IRQ_VECTOR", fsi_register_irq ? 1 : 4);
     fsi_limit = read_env_number("SPU_FSI_CAPTURE_FRAMES", 0);
     mailbox_irq = read_env_number("SPU_MAILBOX_IRQ", 0);
-    if (!fsi_rate || fsi_hz < fsi_rate || fsi_bit >= 24 || !fsi_vector || fsi_vector > 7)
+    if (!fsi_rate || fsi_hz < fsi_rate || fsi_bit >= 24 || !fsi_vector || fsi_vector > 7 ||
+        (fsi_native && (fsi_channels != 2 || fsi_threshold >= fsi_capacity / fsi_channels)))
         return -1;
     for (unsigned j = 0; j < 2; j++) {
         const char *path = getenv(j ? "SPU_FSI_B_DAC" : "SPU_FSI_A_DAC");
