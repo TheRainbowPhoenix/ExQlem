@@ -1,0 +1,39 @@
+# Deterministic stereo pattern generated entirely by DSP stores.
+# 128-frame prefill, then 96-frame refill at each 32-frame threshold.
+    JMP start
+    JMP refill
+    RTI
+    RTI
+    RTI
+    RTI
+    RTI
+    RTI
+start:
+    LDI sp, $0080
+    LDI r0, #64
+    CALL.D emit
+    NOP
+    FSET IE
+idle:
+    IDLE
+    JMP idle
+refill:
+    LDI r0, #48
+    CALL.D emit
+    NOP
+    RTI
+emit:
+    LDI r2, #0x12300
+    LDI r3, #-0x23400
+    LDI a2, #-0x12300
+    LDI a3, #0x23400
+    DO r0, end
+    NOP
+    NOP
+    ST IO[$0009], r2
+    ST IO[$0009], r3
+    ST IO[$0009], a2
+end:
+    ST IO[$0009], a3
+    RTS.D
+    NOP

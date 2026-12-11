@@ -47,13 +47,12 @@ or raw transmit capture with correct speaker playback.
    parametric EQ coefficient generation, gain changes and saturation.
    Existing FFT, MDCT/IMDCT, gain and fixed-coefficient filter tests are
    not proof of the complete codec/processing dispatcher.
-6. **Native audio sink:** connect complete FSI frames to QEMU's audio
-   output API through a bounded frame queue, with backpressure, underrun
-   policy and format conversion at the audio device boundary. Keep
-   guest DSP/FSI sample timestamps driven by virtual time, not host audio
-   callback cadence. Support QEMU audio backend selection and a deterministic
-   WAV capture test; verify real Linux/Windows output and the Exword speaker
-   route. ClassPad has no wired speaker on this board configuration.
+6. **Native audio sink:** the optional Exword FSI-A bridge now submits complete
+   PCM16 frames through QEMU's native AUD_write API and supports named audio
+   backends. See native-fsi-audio.md. Validate physical speaker pacing and
+   integrate the real FSI sample clock and register-controlled output; the
+   bounded queue currently reports dropped frames rather than blocking.
+   ClassPad has no wired speaker on this board configuration.
 7. **Portability and accuracy:** WASM needs an in-process device or a
    supported portable execution path, not a loaded native TCG plugin.
    Add a single-thread mode for hosts without native worker threads.

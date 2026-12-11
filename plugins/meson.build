@@ -59,7 +59,7 @@ if host_os == 'windows'
 endif
 
 user_ss.add(files('user.c', 'api-user.c'))
-system_ss.add(files('system.c', 'api-system.c'))
+system_ss.add(files('system.c', 'api-system.c', '../exword/spu/fsi_audio.c'))
 
 user_ss.add(files('api.c', 'core.c'))
 system_ss.add(files('api.c', 'core.c'))
