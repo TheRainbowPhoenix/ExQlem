@@ -197,8 +197,10 @@ static void start_core(unsigned i)
 {
     if (!global_reset || rst[i] || hold[i] || w[i].core)
         return;
-    if (bank[0] != 255 || bank[1] != 0xff00 || bank[2] != 255 || bank[3] != 0xff00) {
-        fprintf(stderr, "SPU: DSP%u refused unsupported bank profile\n", i);
+    if ((bank[0] != 255 || bank[1] != 0xff00 || bank[2] != 255 || bank[3] != 0xff00) &&
+        !getenv("SPU_ACCEPT_BANKS")) {
+        fprintf(stderr, "SPU: DSP%u refused unsupported bank profile %x %x %x %x\n", i, bank[0],
+                bank[1], bank[2], bank[3]);
         return;
     }
     Core *d = spu_new();

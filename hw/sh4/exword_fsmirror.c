@@ -90,7 +90,7 @@ static const Hook hooks[] = {
 typedef struct {
     uint32_t handle;
     int fd;
-} OpenFile;
+} FsmFile;
 
 typedef struct {
     uint32_t handle;
@@ -103,7 +103,7 @@ typedef struct {
     char *dir, *overlay;
     uint32_t ret_stub; /* guest address of "rts; nop" */
     uint32_t next_handle;
-    OpenFile files[MAX_FILES];
+    FsmFile files[MAX_FILES];
     Search searches[MAX_SEARCH];
     bool trace;
 } FsMirror;
@@ -226,7 +226,7 @@ static uint32_t new_handle(FsMirror *f)
     return HANDLE_BASE + ++f->next_handle;
 }
 
-static OpenFile *find_file(FsMirror *f, uint32_t h)
+static FsmFile *find_file(FsMirror *f, uint32_t h)
 {
     for (int i = 0; i < MAX_FILES; i++) {
         if (f->files[i].handle == h && h) {
@@ -444,10 +444,9 @@ static bool do_find_close(FsMirror *f, CPUSH4State *env)
 
 static bool do_file(FsMirror *f, CPUState *cs, CPUSH4State *env, HookKind k)
 {
-    OpenFile *of = find_file(f, env->gregs[4]);
+    FsmFile *of = find_file(f, env->gregs[4]);
     uint32_t a5 = env->gregs[5], a6 = env->gregs[6], a7 = env->gregs[7];
     g_autofree uint8_t *buf = NULL;
-    GStatBuf st;
     ssize_t n;
 
     if (!of) {
@@ -483,9 +482,15 @@ static bool do_file(FsMirror *f, CPUState *cs, CPUSH4State *env, HookKind k)
         lseek(of->fd, a5, SEEK_SET);
         env->gregs[0] = 0;
         break;
-    case K_SIZE:
-        env->gregs[0] = fstat(of->fd, &st) ? 0 : (uint32_t)st.st_size;
-        break;
+    case K_SIZE: {
+        off_t cur = lseek(of->fd, 0, SEEK_CUR);
+        off_t end = lseek(of->fd, 0, SEEK_END);
+
+        if (cur >= 0 && end >= 0) {
+            lseek(of->fd, cur, SEEK_SET);
+        }
+        env->gregs[0] = end < 0 ? 0 : (end > UINT32_MAX ? UINT32_MAX : (uint32_t)end);
+    } break;
     default: /* K_CLOSE */
         close(of->fd);
         memset(of, 0, sizeof(*of));
