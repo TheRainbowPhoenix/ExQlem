@@ -421,7 +421,8 @@ static void grant_dsp_cycles(uint64_t n)
                             }
                             if (fsi_dac[j] && fsi_written[j] && fsi_written[j] % 1024 < 256)
                                 fflush(fsi_dac[j]);
-                            if (fsi_dac[j] && fsi_limit && fsi_written[j] >= fsi_limit * fsi_channels) {
+                            if (fsi_dac[j] && fsi_limit &&
+                                fsi_written[j] >= fsi_limit * fsi_channels) {
                                 fflush(fsi_dac[j]);
                             }
                         }
@@ -556,8 +557,8 @@ static void shutdown_plugin(qemu_plugin_id_t id, void *opaque)
             fclose(fsi_dac[j]);
     }
     if (fsi_audio)
-        fprintf(stderr, "SPU: native audio frames=%" PRIu64 " dropped=%" PRIu64 "\n",
-                audio_frames, audio_dropped);
+        fprintf(stderr, "SPU: native audio frames=%" PRIu64 " dropped=%" PRIu64 "\n", audio_frames,
+                audio_dropped);
     g_byte_array_unref(buf);
     g_byte_array_unref(write_buf);
 }

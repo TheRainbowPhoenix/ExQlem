@@ -1989,8 +1989,8 @@ int spu_irq_route(Core *d, unsigned bit, unsigned vector)
 int spu_fsi_irq(Core *d, unsigned port, unsigned threshold, unsigned bit, unsigned vector)
 {
     if (port > 1 || !d->fsi[port].clocked ||
-        threshold >= d->fsi[port].capacity / d->fsi[port].frame_words ||
-        bit >= 24 || !vector || vector > 7)
+        threshold >= d->fsi[port].capacity / d->fsi[port].frame_words || bit >= 24 || !vector ||
+        vector > 7)
         return -1;
     FsiTx *f = &d->fsi[port];
     f->threshold = threshold;

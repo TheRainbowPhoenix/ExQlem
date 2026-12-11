@@ -18,7 +18,9 @@ SPU_FSI_AUDIO=fsi SPU_START_MODE=vector \
 ```
 
 For host speakers, use an available QEMU audio driver (see
-`-audiodev help`) instead of wav and retain id=fsi. Set SPU_FSI_RATE and
+`-audiodev help`) instead of wav and retain id=fsi. Linux packages enable
+ALSA (`-audiodev alsa,id=fsi`) and PulseAudio (`-audiodev pa,id=fsi`);
+Windows packages enable DirectSound (`-audiodev dsound,id=fsi`). Set SPU_FSI_RATE and
 SPU_FSI_CHANNELS to match the guest's configured output. Native audio defaults
 to 16 kHz stereo, DSP1, FSI-A, vector 1, mailbox IRQ enabled, 256 sample words
 in the FIFO, 32-frame threshold. The FSI rate and interrupt mapping remain
@@ -56,3 +58,9 @@ committed.
 SPU_FSI_AUDIO_FRAMES limits the native queue submissions only for diagnostic
 captures. Normal speaker use leaves it unset. No Python code creates the WAV;
 it is written by QEMU's native wav audio driver.
+
+The Linux native WAV regression was also exercised with unmodified stock DSP1
+firmware at pitch indices 19 and 39: 4000 stereo frames at 16 kHz, with
+zero dropped frames and exact agreement between the PCM16 WAV payload and
+the high 16 bits of the independently captured 24-bit DAC stream. Physical
+speaker timing and the original full ROM boot are not yet validated.

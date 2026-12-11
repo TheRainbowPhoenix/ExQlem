@@ -58,8 +58,9 @@ bool qemu_plugin_exword_audio_open(const char *audiodev, unsigned rate, unsigned
         .endianness = AUDIO_HOST_ENDIANNESS,
     };
 
-    if (!current_machine || strcmp(object_get_typename(OBJECT(current_machine)), "exword-machine") ||
-        !audiodev || !*audiodev || !rate || rate > 192000 || !channels || channels > 2 || sink.voice)
+    if (!current_machine ||
+        strcmp(object_get_typename(OBJECT(current_machine)), "exword-machine") || !audiodev ||
+        !*audiodev || !rate || rate > 192000 || !channels || channels > 2 || sink.voice)
         return false;
 
     sink.card.state = audio_state_by_name(audiodev, &err);
