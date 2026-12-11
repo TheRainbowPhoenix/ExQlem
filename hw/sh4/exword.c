@@ -33,6 +33,7 @@
 #include "hw/block/flash.h"
 #include "qapi/visitor.h"
 #include "exword_intr.h"
+#include "exword_fsmirror.h"
 #include "audio/audio.h"
 #include "qemu/plugin.h"
 
@@ -196,6 +197,8 @@ struct ExwordMachine {
     uint64_t nand_spb;          /* 512+16 byte sectors per erase block */
     uint64_t nand_id;           /* low 40 bits: 5 ID bytes, first in MSB */
     int nand_mode;              /* 0 idle, 1 read, 2 program */
+    size_t nand_dpos;           /* DMA stream position (528-byte sectors) */
+    MemoryRegion eccu;          /* ECC unit: registers + ECCBUF, no errors */
     uint8_t *nand_m, *nand_s;   /* main/spare staging */
     size_t nand_mlen, nand_mpos, nand_slen, nand_spos;
     unsigned nand_nsec;
@@ -207,6 +210,7 @@ struct ExwordMachine {
     SdCardState sdc;
     BlockBackend *sd_blk;
     char *sd_path;
+    char *fsmirror_dir, *fsmirror_overlay;
     bool sd_ro;
     MemoryRegion io_cmod, io_sdhi;
 
@@ -1119,6 +1123,8 @@ static uint8_t port_read8(ExwordMachine *m, unsigned o)
         return latch;
     }
     switch (o) {
+    case 0x122:
+        return m->nand_blk ? latch | 8 : latch;        /* PB3: NAND R/B# */
     case 0x12e: return latch | 0x10;                   /* PH4: no cable */
     case 0x134: return (latch & ~7) | 4 | (m->pen ? 0 : 1) | 2;
     case 0x13a: return latch | 1;
@@ -1293,9 +1299,13 @@ static void lcd_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 }
 
 static const MemoryRegionOps lcd_ops = {
-    .read = lcd_read, .write = lcd_write,
+    .read = lcd_read,
+    .write = lcd_write,
     .endianness = DEVICE_BIG_ENDIAN,
-    .valid.min_access_size = 1, .valid.max_access_size = 4,
+    /* DMAC 16/32-byte bursts arrive as 8-byte stores: split them */
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.max_access_size = 4,
 };
 
 /* display console: the EX-word panel is shown rotated 180 degrees like clemu
@@ -1403,6 +1413,50 @@ static void cp_key_event(ExwordMachine *m, int q, bool down)
     }
 }
 
+/*
+ * EX-word keyboard: KIU (row, column) from the ROM key table at 80138aa8
+ * (positions as in clemu's exword_keys.py).  Home = power, Esc = back,
+ * Return = confirm, F9..F12 = history/zoom/jump/audio, Insert = symbol.
+ */
+static void ex_key_event(ExwordMachine *m, int q, bool down)
+{
+    static const struct {
+        int q;
+        uint8_t row, col;
+    } map[] = {
+        {Q_KEY_CODE_HOME, 0, 0},   {Q_KEY_CODE_F1, 1, 1},        {Q_KEY_CODE_F2, 1, 2},
+        {Q_KEY_CODE_F3, 1, 3},     {Q_KEY_CODE_F4, 1, 4},        {Q_KEY_CODE_F5, 1, 5},
+        {Q_KEY_CODE_F6, 2, 1},     {Q_KEY_CODE_F7, 1, 6},        {Q_KEY_CODE_F8, 1, 7},
+        {Q_KEY_CODE_Q, 3, 1},      {Q_KEY_CODE_W, 3, 2},         {Q_KEY_CODE_E, 4, 1},
+        {Q_KEY_CODE_R, 5, 1},      {Q_KEY_CODE_T, 5, 2},         {Q_KEY_CODE_Y, 7, 4},
+        {Q_KEY_CODE_U, 6, 1},      {Q_KEY_CODE_I, 6, 2},         {Q_KEY_CODE_O, 7, 1},
+        {Q_KEY_CODE_P, 8, 1},      {Q_KEY_CODE_A, 3, 3},         {Q_KEY_CODE_S, 4, 2},
+        {Q_KEY_CODE_D, 4, 3},      {Q_KEY_CODE_F, 5, 3},         {Q_KEY_CODE_G, 7, 5},
+        {Q_KEY_CODE_H, 6, 5},      {Q_KEY_CODE_J, 6, 3},         {Q_KEY_CODE_K, 7, 2},
+        {Q_KEY_CODE_L, 8, 2},      {Q_KEY_CODE_Z, 3, 5},         {Q_KEY_CODE_X, 4, 4},
+        {Q_KEY_CODE_C, 5, 4},      {Q_KEY_CODE_V, 5, 5},         {Q_KEY_CODE_B, 5, 7},
+        {Q_KEY_CODE_N, 6, 4},      {Q_KEY_CODE_M, 7, 3},         {Q_KEY_CODE_SHIFT, 3, 4},
+        {Q_KEY_CODE_F9, 3, 6},     {Q_KEY_CODE_PGUP, 3, 7},      {Q_KEY_CODE_PGDN, 4, 7},
+        {Q_KEY_CODE_ESC, 5, 6},    {Q_KEY_CODE_F10, 4, 5},       {Q_KEY_CODE_F11, 4, 6},
+        {Q_KEY_CODE_INSERT, 8, 3}, {Q_KEY_CODE_BACKSPACE, 8, 4}, {Q_KEY_CODE_F12, 8, 5},
+        {Q_KEY_CODE_UP, 7, 6},     {Q_KEY_CODE_LEFT, 7, 7},      {Q_KEY_CODE_RET, 6, 6},
+        {Q_KEY_CODE_DOWN, 6, 7},   {Q_KEY_CODE_RIGHT, 8, 7},
+    };
+
+    for (size_t i = 0; i < G_N_ELEMENTS(map); i++) {
+        if (map[i].q == q) {
+            uint16_t bit = 1 << (map[i].col + (map[i].row & 1) * 8);
+
+            if (down) {
+                m->keys[map[i].row / 2] |= bit;
+            } else {
+                m->keys[map[i].row / 2] &= ~bit;
+            }
+            return;
+        }
+    }
+}
+
 /* absolute pointer -> touch panel */
 static void exword_input_event(DeviceState *dev, QemuConsole *src,
                                InputEvent *evt)
@@ -1414,8 +1468,8 @@ static void exword_input_event(DeviceState *dev, QemuConsole *src,
     switch (evt->type) {
     case INPUT_EVENT_KIND_KEY:
         if (evt->u.key.data->key->type == KEY_VALUE_KIND_QCODE) {
-            cp_key_event(m, evt->u.key.data->key->u.qcode.data,
-                         evt->u.key.data->down);
+            (m->cp ? cp_key_event : ex_key_event)(m, evt->u.key.data->key->u.qcode.data,
+                                                  evt->u.key.data->down);
         }
         break;
     case INPUT_EVENT_KIND_ABS:
@@ -1479,6 +1533,9 @@ static uint32_t fl_mask(unsigned idx)
 
 #define NAND_SSZ 528
 
+static void dma_irq(ExwordMachine *m, int ch);
+static bool nand_dma(ExwordMachine *m, int ch);
+
 static int64_t nand_size(ExwordMachine *m)
 {
     return m->nand_blk ? blk_getlength(m->nand_blk) : 0;
@@ -1539,11 +1596,27 @@ static void nand_start(ExwordMachine *m)
     m->nand_m = m->nand_s = NULL;
     m->nand_mode = 0;
     m->nand_mlen = m->nand_mpos = m->nand_slen = m->nand_spos = 0;
+    m->nand_dpos = 0;
+    if (!n && (c1 == 0x00 || c1 == 0x80)) {
+        n = (m->fl[5] & 0xffff) / 0x220; /* command access: FLDTCNTR */
+    }
     EXW_TRACE(LOG_UNIMP, "TRACE nand cmd=%02x/%02x dcr=%x adr=%x/%x n=%u\n",
               c1, c2, dcr, m->fl[3], m->fl[4], n);
 
-    if (c1 == 0x90) {
+    if (c1 == 0x90 && (m->fl[0] & 0x10)) { /* CE1: nothing fitted */
+        m->fl[4] = 0;
+        m->nand_mode = 1;
+        m->nand_m = g_malloc0(8);
+        m->nand_s = g_malloc0(1);
+        m->nand_mlen = 8;
+    } else if (c1 == 0x90) {
         m->fl[4] = (uint32_t)(m->nand_id >> 8);      /* first four ID bytes */
+        /* the stock probe (8004d3a6) fetches 6 ID bytes through the FIFO */
+        m->nand_mode = 1;
+        m->nand_m = g_malloc0(8);
+        stq_be_p(m->nand_m, (uint64_t)m->nand_id << 24);
+        m->nand_s = g_malloc0(1);
+        m->nand_mlen = 8;
     } else if (c1 == 0x70) {
         m->fl[4] = 0xe0e0e0e0;                        /* seen on a real A8500 */
     } else if (c1 == 0x00 && c2 == 0x30) {
@@ -1652,8 +1725,9 @@ static uint64_t fl_read(void *opaque, hwaddr off, unsigned size)
     ExwordMachine *m = opaque;
     unsigned idx = off / 4;
 
-    if (m->nand_blk && (off == 0x50 || off == 0x60)) {
-        return nand_fifo_read(m, off == 0x60);
+    /* FLDTFIFO/FLECFIFO (CPU, +24/+28) and FLDTFIFO2/FLECFIFO2 (DMA, +50/+60) */
+    if (m->nand_blk && (off == 0x24 || off == 0x28 || off == 0x50 || off == 0x60)) {
+        return nand_fifo_read(m, off == 0x28 || off == 0x60);
     }
     if (idx >= 0x28) {
         return 0;
@@ -1671,8 +1745,8 @@ static void fl_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 
     EXW_TRACE(LOG_UNIMP, "TRACE flctl w %x=%x pc=%x\n", (unsigned)off,
                   (unsigned)v, m->env->pc);
-    if (m->nand_blk && (off == 0x50 || off == 0x60)) {
-        nand_fifo_write(m, off == 0x60, v);
+    if (m->nand_blk && (off == 0x24 || off == 0x28 || off == 0x50 || off == 0x60)) {
+        nand_fifo_write(m, off == 0x28 || off == 0x60, v);
         return;
     }
     if (idx >= 0x28) {
@@ -1687,6 +1761,9 @@ static void fl_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
             if (m->nand_blk) {
                 m->fl[idx] &= ~2u;
                 nand_start(m);
+                for (int ch = 0; ch < 6; ch++) {
+                    nand_dma(m, ch);
+                }
             } else {
                 m->fl[idx] |= 2;
                 /* no NAND attached: R/B# never goes ready -> busy timeout */
@@ -1700,6 +1777,62 @@ static void fl_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         uint32_t mk = (size == 4 ? 0xffffffffu : ((1u << (8 * size)) - 1)) << sh;
         m->fl[idx] = ((m->fl[idx] & ~mk) | ((v << sh) & mk)) & fl_mask(idx);
     }
+}
+
+/*
+ * The stock firmware moves sectors with DMAC channels that take their request
+ * from FLCTL: the FIFO carries 512 data + 16 control bytes per sector.
+ */
+static bool nand_dma(ExwordMachine *m, int ch)
+{
+    uint32_t chcr = m->dchcr[ch];
+    uint32_t src = m->dsar[ch] & 0x1fffffff, dst = m->ddar[ch] & 0x1fffffff;
+    bool rd = (src & ~0x1f) == 0x04cc0040, wr = (dst & ~0x1f) == 0x04cc0040;
+    int ts = ((chcr >> 20) & 3) << 2 | ((chcr >> 3) & 3);
+    unsigned unit = ts == 0 ? 1 : ts == 1 ? 2 : ts == 2 ? 4 : ts == 3 || ts == 11 ? 16 : 32;
+    size_t len = (size_t)m->dtcr[ch] * unit, total, i;
+    uint8_t *buf;
+
+    rd |= (src & ~0xf) == 0x04cc0050;
+    wr |= (dst & ~0xf) == 0x04cc0050;
+    if (!m->nand_blk || !(rd || wr)) {
+        return false;
+    }
+    if (!(chcr & 1) || (chcr & 2) || !(m->dmaor & 1) || !len) {
+        return true;
+    }
+    total = rd ? m->nand_mlen / 512 * NAND_SSZ : m->nand_nsec * NAND_SSZ;
+    if (m->nand_mode != (rd ? 1 : 2) || m->nand_dpos + len > total) {
+        return true; /* wait for the NAND command */
+    }
+    buf = g_malloc(len);
+    if (wr) {
+        address_space_read(&address_space_memory, m->dsar[ch], MEMTXATTRS_UNSPECIFIED, buf, len);
+    }
+    for (i = 0; i < len; i++) {
+        size_t k = m->nand_dpos + i, sec = k / NAND_SSZ, off = k % NAND_SSZ;
+        uint8_t *p = off < 512 ? m->nand_m + sec * 512 + off : m->nand_s + sec * 16 + off - 512;
+        if (rd) {
+            buf[i] = *p;
+        } else {
+            *p = buf[i];
+        }
+    }
+    if (rd) {
+        address_space_write(&address_space_memory, m->ddar[ch], MEMTXATTRS_UNSPECIFIED, buf, len);
+        m->ddar[ch] += len;
+    } else {
+        m->dsar[ch] += len;
+    }
+    g_free(buf);
+    m->nand_dpos += len;
+    m->dtcr[ch] = 0;
+    m->dchcr[ch] |= 2;
+    dma_irq(m, ch);
+    if (wr && m->nand_dpos == total) {
+        nand_prog_commit(m);
+    }
+    return true;
 }
 
 static const MemoryRegionOps fl_ops = {
@@ -2428,6 +2561,9 @@ static void dma_run(ExwordMachine *m, int ch)
     int loops, sz;
     bool quad = false;
 
+    if (nand_dma(m, ch)) {
+        return;
+    }
     /* SCIF transfers are triggered by FIFO space, never by writing DE. */
     if (dma_scif_channel(m,ch)) {
         scif_dma_kick(m);
@@ -2607,11 +2743,20 @@ static void key_cb(void *opaque)
     }
     if (held || memcmp(m->keys, m->key_last, sizeof(m->keys))) {
         memcpy(m->key_last, m->keys, sizeof(m->keys));
-        m->key_flags |= 2;
+        m->key_flags |= held ? 2 : 2 | 4; /* 4: all keys released */
         if (bits == 1) {
             m->key_flags |= 8;
         }
         key_update_irq(m);
+        /*
+         * In software/R-standby (STBCR bit 7 / bit 5) the KEYSC wakes the
+         * CPU even though the firmware has zeroed every INTC priority.
+         */
+        if (m->cs->halted && (m->key_flags & (m->key_enable >> 8) & 0x7f) &&
+            (((uint8_t *)memory_region_get_ram_ptr(&m->lat[7]))[0x23] & 0xa0)) {
+            m->cs->halted = 0;
+            qemu_cpu_kick(m->cs);
+        }
     }
     timer_mod(m->key_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20000000);
 }
@@ -2623,6 +2768,14 @@ static uint64_t key_read(void *opaque, hwaddr off, unsigned size)
 
     if (off < 0xc && size == 2) {
         return m->keys[off / 2];
+    }
+    if (off == 0x12 && size == 2) { /* KIUSTATEREG: 1 = idle */
+        for (int i = 0; i < 6; i++) {
+            if (m->keys[i]) {
+                return 0;
+            }
+        }
+        return 1;
     }
     if (off == 0x14 && size == 2) {
         return m->key_enable | m->key_flags | 2;
@@ -4056,6 +4209,20 @@ static void exword_init(MachineState *machine)
                d, l);
         g_free(d);
     }
+    if (m->fsmirror_dir) {
+        gchar *ovl = m->fsmirror_overlay ? g_strdup(m->fsmirror_overlay)
+                                         : g_build_filename(m->fsmirror_dir, "_overlay", NULL);
+
+        if (m->nor_path) {
+            error_report("exword: fsmirror= needs the RAM-backed ROM, not nor=");
+            exit(1);
+        }
+        if (!exw_fsmirror_install(sys, memory_region_get_ram_ptr(&m->rom_mr), nor_size,
+                                  m->fsmirror_dir, ovl, &error_fatal)) {
+            exit(1);
+        }
+        g_free(ovl);
+    }
     if (m->dump) {
         load_into(&m->ram, m->dump, "RAM16A.BIN");
         load_into(&m->rsram, m->dump, "RS64KA.BIN");
@@ -4121,6 +4288,8 @@ static void exword_init(MachineState *machine)
         memory_region_add_subregion_overlap(sys, 0xfe2ffd00 + i * 0x100000,
                                             &m->io_spu[i], 5);
     }
+    memory_region_init_ram(&m->eccu, NULL, "exword.eccu", 0x2000, &error_fatal);
+    memory_region_add_subregion_overlap(sys, 0xfd000000, &m->eccu, 1);
     add_io(m, &m->io_flctl, &fl_ops, "exword.flctl", 0x04cc0000, 0x1100, 5);
     for (i = 0x20; i < 0x24; i++) {
         m->fl[i] = 0x03ff03ff;
@@ -4282,6 +4451,28 @@ static void exword_set_sd(Object *obj, const char *v, Error **errp)
 {
     g_free(EXWORD_MACHINE(obj)->sd_path);
     EXWORD_MACHINE(obj)->sd_path = g_strdup(v);
+}
+
+static char *exword_get_fsmirror(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->fsmirror_dir);
+}
+
+static void exword_set_fsmirror(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->fsmirror_dir);
+    EXWORD_MACHINE(obj)->fsmirror_dir = g_strdup(v);
+}
+
+static char *exword_get_fsmirror_overlay(Object *obj, Error **errp)
+{
+    return g_strdup(EXWORD_MACHINE(obj)->fsmirror_overlay);
+}
+
+static void exword_set_fsmirror_overlay(Object *obj, const char *v, Error **errp)
+{
+    g_free(EXWORD_MACHINE(obj)->fsmirror_overlay);
+    EXWORD_MACHINE(obj)->fsmirror_overlay = g_strdup(v);
 }
 
 static bool exword_get_sdro(Object *obj, Error **errp)
@@ -4469,6 +4660,17 @@ static void exword_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "sd", exword_get_sd, exword_set_sd);
     object_class_property_set_description(oc, "sd",
         "Raw image file used as the SD card in the SDHI slot");
+    object_class_property_add_str(oc, "fsmirror", exword_get_fsmirror, exword_set_fsmirror);
+    object_class_property_set_description(
+        oc, "fsmirror",
+        "Host directory with DRV0/ and DATA0/ served as the \\\\drv0 and "
+        "\\\\data0 volumes (XD-A8500 ROM only, no NAND dump needed)");
+    object_class_property_add_str(oc, "fsmirror-overlay", exword_get_fsmirror_overlay,
+                                  exword_set_fsmirror_overlay);
+    object_class_property_set_description(
+        oc, "fsmirror-overlay",
+        "Directory receiving guest writes to the mirrored volumes "
+        "(default: <fsmirror>/_overlay)");
     object_class_property_add_bool(oc, "sd-ro", exword_get_sdro, exword_set_sdro);
     object_class_property_set_description(oc, "sd-ro",
         "Open the SD image as a throw-away snapshot (writes are discarded)");
