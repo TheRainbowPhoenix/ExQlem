@@ -124,6 +124,7 @@ typedef struct {
     FsmFile files[MAX_FILES];
     Search searches[MAX_SEARCH];
     bool trace;
+    bool addin_compat;
 } FsMirror;
 
 #define TRACE(f, ...)                                                                              \
@@ -237,6 +238,102 @@ static void host_paths(FsMirror *f, char **parts, int n, char **src, char **ovl)
     *ovl = resolve_ci(f->overlay, parts, n);
 }
 
+/* The second ROM keeps its launch registry separately from adminieu.inf.
+ * Populate only an empty registry, and only from real, validated host add-ins.
+ * The five-character stem layout is the verified d0xxxxx form. This is a
+ * compatibility bridge, not an implementation of Casio's installer. */
+#define ADDIN_REGISTRY 0x8c722018u
+#define ADDIN_RECORD_SIZE 0xe6
+#define ADDIN_MAX_RECORDS 100
+#define ADDIN_INDEX_RECORD_SIZE 0xb4
+
+static void register_host_addins(FsMirror *f, CPUState *cs, const char *index_path)
+{
+    uint8_t first[10], row[ADDIN_INDEX_RECORD_SIZE];
+    g_autofree uint8_t *table = g_malloc0(ADDIN_RECORD_SIZE * ADDIN_MAX_RECORDS);
+    unsigned n = 0;
+    int fd;
+
+    if (cpu_memory_rw_debug(cs, ADDIN_REGISTRY, first, sizeof(first), false) < 0 ||
+        !((lduw_be_p(first) == 0 && first[2] == 0) || lduw_be_p(first) == 0xffff)) {
+        return;
+    }
+    fd = g_open(index_path, O_RDONLY | O_BINARY, 0);
+    if (fd < 0) {
+        return;
+    }
+    for (unsigned scanned = 0; scanned < ADDIN_MAX_RECORDS && n < ADDIN_MAX_RECORDS - 1;
+         scanned++) {
+        char stem[6], *parts[4];
+        g_autofree char *file = NULL, *src = NULL, *ovl = NULL;
+        uint8_t header[0x80], *rec;
+        const uint8_t *end;
+        size_t len;
+        int image;
+        bool valid = true, duplicate = false;
+
+        if (read(fd, row, sizeof(row)) != sizeof(row)) {
+            break;
+        }
+        end = memchr(row, 0, 6);
+        if (!end || end == row) {
+            continue;
+        }
+        len = end - row;
+        for (size_t i = 0; i < len; i++) {
+            if (!g_ascii_isalnum(row[i]) && row[i] != '_') {
+                valid = false;
+                break;
+            }
+            stem[i] = g_ascii_tolower(row[i]);
+        }
+        if (!valid) {
+            continue;
+        }
+        stem[len] = 0;
+        for (unsigned i = 0; i < n; i++) {
+            if (!strcmp((char *)table + i * ADDIN_RECORD_SIZE + 4, stem)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        file = g_strdup_printf("%s.d01", stem);
+        parts[0] = "DRV0";
+        parts[1] = stem;
+        parts[2] = "_CONTENT";
+        parts[3] = file;
+        host_paths(f, parts, 4, &src, &ovl);
+        image = g_open(g_file_test(ovl, G_FILE_TEST_IS_REGULAR) ? ovl : src,
+                       O_RDONLY | O_BINARY, 0);
+        if (image < 0) {
+            continue;
+        }
+        valid = read(image, header, sizeof(header)) == sizeof(header) &&
+                !memcmp(header, "CASIODICPLUGIN10", 16) && lduw_be_p(header + 0x22) == 0;
+        close(image);
+        if (!valid) {
+            continue;
+        }
+        rec = table + n++ * ADDIN_RECORD_SIZE;
+        stw_be_p(rec, 1); /* tested module type for external .d01 images */
+        memcpy(rec + 2, "d0", 2);
+        memcpy(rec + 4, stem, len);
+        memcpy(rec + 10, file, strlen(file) + 1);
+    }
+    close(fd);
+    if (!n) {
+        return;
+    }
+    stw_be_p(table + n * ADDIN_RECORD_SIZE, 0xffff);
+    if (cpu_memory_rw_debug(cs, ADDIN_REGISTRY, table,
+                            n * ADDIN_RECORD_SIZE + 2, true) == 0) {
+        TRACE(f, "registered %u host add-ins\n", n);
+    }
+}
+
 /* ---- handle tables ------------------------------------------------ */
 
 static uint32_t new_handle(FsMirror *f)
@@ -302,10 +399,14 @@ static bool do_open(FsMirror *f, CPUState *cs, CPUSH4State *env)
     char **parts = parse_path(path);
     g_autofree char *src = NULL, *ovl = NULL;
     int fd = -1, slot = -1;
+    bool addin_index;
 
     if (!parts) {
         return false;
     }
+    addin_index = f->addin_compat && g_strv_length(parts) == 2 &&
+                  !g_ascii_strcasecmp(parts[0], "DRV0") &&
+                  !g_ascii_strcasecmp(parts[1], "adminieu.inf");
     host_paths(f, parts, g_strv_length(parts), &src, &ovl);
     g_strfreev(parts);
     for (int i = 0; i < MAX_FILES; i++) {
@@ -336,6 +437,9 @@ static bool do_open(FsMirror *f, CPUState *cs, CPUSH4State *env)
         TRACE(f, "MISSING %s mode=%x\n", path, mode);
         env->gregs[0] = (uint32_t)FS_ERR;
         return true;
+    }
+    if (addin_index && !(mode & 4)) {
+        register_host_addins(f, cs, g_file_test(ovl, G_FILE_TEST_EXISTS) ? ovl : src);
     }
     f->files[slot].handle = new_handle(f);
     f->files[slot].fd = fd;
@@ -633,6 +737,7 @@ bool exw_fsmirror_install(MemoryRegion *sysmem, uint8_t *rom, size_t rom_len, co
 {
     FsMirror *f;
     const Hook *profile;
+    bool addin_compat = getenv("EXW_FSM_ADDIN_COMPAT") != NULL;
     uint8_t *sh;
 
     if (rom_len < FSM_WIN_END) {
@@ -651,6 +756,11 @@ bool exw_fsmirror_install(MemoryRegion *sysmem, uint8_t *rom, size_t rom_len, co
         error_setg(errp, "fsmirror: %s is not a directory", dir);
         return false;
     }
+    if (addin_compat && (profile != hooks_alt || rom_len < 0x26271a ||
+                         ldl_be_p(rom + 0x262716) != 0xa02a2122)) {
+        error_setg(errp, "fsmirror: add-in compatibility requires the second ROM profile");
+        return false;
+    }
     if (getenv("EXW_FSM_BOOT_COMPAT")) {
         if (profile != hooks_alt) {
             error_setg(errp, "fsmirror: boot compatibility requires the second ROM profile");
@@ -660,8 +770,13 @@ bool exw_fsmirror_install(MemoryRegion *sysmem, uint8_t *rom, size_t rom_len, co
             return false;
         }
     }
+    if (addin_compat) {
+        /* Keep content categories 1/2 instead of remapping to text 3/4. */
+        put16(rom + 0x262718, 0x0009);
+    }
     f = g_new0(FsMirror, 1);
     f->hooks = profile;
+    f->addin_compat = addin_compat;
     f->dir = g_strdup(dir);
     f->overlay = g_strdup(overlay);
     f->trace = getenv("EXW_FSM_TRACE") != NULL;
