@@ -197,7 +197,6 @@ struct ExwordMachine {
     uint64_t nand_spb;          /* 512+16 byte sectors per erase block */
     uint64_t nand_id;           /* low 40 bits: 5 ID bytes, first in MSB */
     int nand_mode;              /* 0 idle, 1 read, 2 program */
-    size_t nand_dpos;           /* DMA stream position (528-byte sectors) */
     MemoryRegion eccu;          /* ECC unit: registers + ECCBUF, no errors */
     uint8_t *nand_m, *nand_s;   /* main/spare staging */
     size_t nand_mlen, nand_mpos, nand_slen, nand_spos;
@@ -238,8 +237,10 @@ struct ExwordMachine {
     /* RTC */
     uint8_t rcr1, rcr2, rcr3, rsecar, rminar, rhar, rwkar, rdayar, rmonar;
     uint16_t ryrar;
-    int64_t rtc_base_us;
-    QEMUTimer *rtc_timer;
+    int64_t rtc_base_us;       /* calendar epoch minus virtual elapsed time */
+    uint16_t rtc_stopped[8];  /* writable BCD counters, R64CNT..RYRCNT */
+    int rtc_wday_offset;
+    QEMUTimer *rtc_timer, *rtc_carry_timer;
 
     /* CCN */
     uint8_t ccn[0x100];
@@ -1596,7 +1597,6 @@ static void nand_start(ExwordMachine *m)
     m->nand_m = m->nand_s = NULL;
     m->nand_mode = 0;
     m->nand_mlen = m->nand_mpos = m->nand_slen = m->nand_spos = 0;
-    m->nand_dpos = 0;
     if (!n && (c1 == 0x00 || c1 == 0x80)) {
         n = (m->fl[5] & 0xffff) / 0x220; /* command access: FLDTCNTR */
     }
@@ -1735,7 +1735,11 @@ static uint64_t fl_read(void *opaque, hwaddr off, unsigned size)
     if (size == 4 || idx == 0x2c / 4) {
         return m->fl[idx];   /* FLTRCR is an 8-bit register */
     }
-    return (m->fl[idx] >> (8 * (3 - (off & 3)))) >> 0 & ((1u << (8 * size)) - 1);
+    if ((off & 3) + size > 4) {
+        return 0;
+    }
+    return (m->fl[idx] >> (8 * (4 - (off & 3) - size))) &
+           ((1u << (8 * size)) - 1);
 }
 
 static void fl_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
@@ -1772,64 +1776,103 @@ static void fl_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
         }
     } else if (size == 4) {
         m->fl[idx] = v & fl_mask(idx);
-    } else {
+    } else if ((off & 3) + size <= 4) {
         unsigned sh = 8 * (4 - (off & 3) - size);
-        uint32_t mk = (size == 4 ? 0xffffffffu : ((1u << (8 * size)) - 1)) << sh;
+        uint32_t mk = ((1u << (8 * size)) - 1) << sh;
         m->fl[idx] = ((m->fl[idx] & ~mk) | ((v << sh) & mk)) & fl_mask(idx);
     }
 }
 
 /*
- * The stock firmware moves sectors with DMAC channels that take their request
- * from FLCTL: the FIFO carries 512 data + 16 control bytes per sector.
+ * CY443 sets up DMAC0 at FLDTFIFO2 (+0x50) and DMAC1 at FLECFIFO2
+ * (+0x60), each in 16-byte bursts. Main and spare are independent
+ * streams; both channels must reach TE before the ROM leaves its poll.
+ * PIO and DMA consume the same staging cursors.
  */
+static int nand_dma_fifo(uint32_t addr)
+{
+    if (addr == 0x04cc0024 || (addr >= 0x04cc0050 && addr < 0x04cc0060)) {
+        return 0;
+    }
+    if (addr == 0x04cc0028 || (addr >= 0x04cc0060 && addr < 0x04cc0070)) {
+        return 1;
+    }
+    return -1;
+}
+
 static bool nand_dma(ExwordMachine *m, int ch)
 {
     uint32_t chcr = m->dchcr[ch];
-    uint32_t src = m->dsar[ch] & 0x1fffffff, dst = m->ddar[ch] & 0x1fffffff;
-    bool rd = (src & ~0x1f) == 0x04cc0040, wr = (dst & ~0x1f) == 0x04cc0040;
+    int src = nand_dma_fifo(m->dsar[ch] & 0x1fffffff);
+    int dst = nand_dma_fifo(m->ddar[ch] & 0x1fffffff);
+    bool rd = src >= 0;
+    int fifo = rd ? src : dst;
     int ts = ((chcr >> 20) & 3) << 2 | ((chcr >> 3) & 3);
-    unsigned unit = ts == 0 ? 1 : ts == 1 ? 2 : ts == 2 ? 4 : ts == 3 || ts == 11 ? 16 : 32;
-    size_t len = (size_t)m->dtcr[ch] * unit, total, i;
+    int mode = (chcr >> (rd ? 14 : 12)) & 3;
+    unsigned unit;
     uint8_t *buf;
+    size_t *pos, end;
+    uint32_t *addr;
 
-    rd |= (src & ~0xf) == 0x04cc0050;
-    wr |= (dst & ~0xf) == 0x04cc0050;
-    if (!m->nand_blk || !(rd || wr)) {
+    if (fifo < 0) {
         return false;
     }
-    if (!(chcr & 1) || (chcr & 2) || !(m->dmaor & 1) || !len) {
+    if (!m->nand_blk || (src >= 0 && dst >= 0) ||
+        !(chcr & 1) || (chcr & 2) || !(m->dmaor & 1) ||
+        (m->dmaor & 6) || !m->dtcr[ch] ||
+        m->nand_mode != (rd ? 1 : 2)) {
         return true;
     }
-    total = rd ? m->nand_mlen / 512 * NAND_SSZ : m->nand_nsec * NAND_SSZ;
-    if (m->nand_mode != (rd ? 1 : 2) || m->nand_dpos + len > total) {
-        return true; /* wait for the NAND command */
+    switch (ts) {
+    case 0: unit = 1; break;
+    case 1: unit = 2; break;
+    case 2: unit = 4; break;
+    case 3: case 11: unit = 16; break;
+    case 4: case 12: unit = 32; break;
+    case 7: unit = 8; break;
+    default: return true;
     }
-    buf = g_malloc(len);
-    if (wr) {
-        address_space_read(&address_space_memory, m->dsar[ch], MEMTXATTRS_UNSPECIFIED, buf, len);
-    }
-    for (i = 0; i < len; i++) {
-        size_t k = m->nand_dpos + i, sec = k / NAND_SSZ, off = k % NAND_SSZ;
-        uint8_t *p = off < 512 ? m->nand_m + sec * 512 + off : m->nand_s + sec * 16 + off - 512;
-        if (rd) {
-            buf[i] = *p;
-        } else {
-            *p = buf[i];
-        }
-    }
+    buf = fifo ? m->nand_s : m->nand_m;
     if (rd) {
-        address_space_write(&address_space_memory, m->ddar[ch], MEMTXATTRS_UNSPECIFIED, buf, len);
-        m->ddar[ch] += len;
+        pos = fifo ? &m->nand_spos : &m->nand_mpos;
+        end = fifo ? m->nand_slen : m->nand_mlen;
+        addr = &m->ddar[ch];
     } else {
-        m->dsar[ch] += len;
+        pos = fifo ? &m->nand_slen : &m->nand_mlen;
+        end = m->nand_nsec * (fifo ? 16u : 512u);
+        addr = &m->dsar[ch];
     }
-    g_free(buf);
-    m->nand_dpos += len;
-    m->dtcr[ch] = 0;
-    m->dchcr[ch] |= 2;
-    dma_irq(m, ch);
-    if (wr && m->nand_dpos == total) {
+    while (m->dtcr[ch] && *pos <= end && unit <= end - *pos) {
+        MemTxResult ret;
+        if (rd) {
+            ret = address_space_write(&address_space_memory, *addr,
+                                      MEMTXATTRS_UNSPECIFIED, buf + *pos, unit);
+        } else {
+            ret = address_space_read(&address_space_memory, *addr,
+                                     MEMTXATTRS_UNSPECIFIED, buf + *pos, unit);
+        }
+        if (ret != MEMTX_OK) {
+            m->dmaor |= 4; /* address error */
+            break;
+        }
+        *pos += unit;
+        if (mode == 1) {
+            *addr += unit;
+        } else if (mode == 2) {
+            *addr -= unit;
+        }
+        m->dtcr[ch]--;
+    }
+    nand_update_cnt(m);
+    if (!m->dtcr[ch]) {
+        m->dchcr[ch] |= 2;
+        dma_irq(m, ch);
+    }
+    EXW_TRACE(LOG_UNIMP, "TRACE nand dma ch=%d %s %s pos=%zu/%zu remaining=%u\n",
+              ch, rd ? "read" : "write", fifo ? "spare" : "main",
+              *pos, end, m->dtcr[ch]);
+    if (!rd && m->nand_mlen == m->nand_nsec * 512u &&
+        m->nand_slen == m->nand_nsec * 16u) {
         nand_prog_commit(m);
     }
     return true;
@@ -2820,14 +2863,119 @@ static uint8_t bcd(int v)
     return ((v / 10) << 4) | (v % 10);
 }
 
+static int rtc_unbcd(unsigned v)
+{
+    int n = 0, scale = 1;
+
+    do {
+        if ((v & 15) > 9) {
+            return -1;
+        }
+        n += (v & 15) * scale;
+        scale *= 10;
+        v >>= 4;
+    } while (v);
+    return n;
+}
+
+static int64_t rtc_virtual_us(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000;
+}
+
+static int64_t rtc_now(ExwordMachine *m)
+{
+    return m->rtc_base_us + rtc_virtual_us();
+}
+
+static void rtc_snapshot(ExwordMachine *m, uint16_t *reg)
+{
+    int64_t us = rtc_now(m);
+    GDateTime *t = g_date_time_new_from_unix_utc(us / 1000000);
+    int y = g_date_time_get_year(t);
+
+    reg[0] = (us % 1000000) * 128 / 1000000;
+    reg[1] = bcd(g_date_time_get_second(t));
+    reg[2] = bcd(g_date_time_get_minute(t));
+    reg[3] = bcd(g_date_time_get_hour(t));
+    reg[4] = (g_date_time_get_day_of_week(t) + m->rtc_wday_offset + 7) % 7;
+    reg[5] = bcd(g_date_time_get_day_of_month(t));
+    reg[6] = bcd(g_date_time_get_month(t));
+    reg[7] = (bcd(y / 100) << 8) | bcd(y % 100);
+    g_date_time_unref(t);
+}
+
+/* CY443 stops and resets the divider, writes the calendar in BCD
+ * (year first, seconds last), then sets START. Commit as a single date
+ * so intermediate combinations such as Feb 31 cannot lose writes. */
+static void rtc_resume(ExwordMachine *m)
+{
+    uint16_t *r = m->rtc_stopped;
+    int y = rtc_unbcd(r[7]), mon = rtc_unbcd(r[6]);
+    int d = rtc_unbcd(r[5]), h = rtc_unbcd(r[3]);
+    int min = rtc_unbcd(r[2]), sec = rtc_unbcd(r[1]);
+    GDateTime *t = NULL;
+
+    if (y >= 1 && y <= 9999 && mon >= 1 && mon <= 12 &&
+        d >= 1 && d <= 31 && h >= 0 && h < 24 &&
+        min >= 0 && min < 60 && sec >= 0 && sec < 60) {
+        t = g_date_time_new_utc(y, mon, d, h, min, sec);
+    }
+    if (!t) {
+        qemu_log_mask(LOG_GUEST_ERROR, "exword: invalid RTC calendar on START\n");
+        return;
+    }
+    m->rtc_base_us = g_date_time_to_unix(t) * 1000000LL +
+                     (int64_t)r[0] * 1000000 / 128 - rtc_virtual_us();
+    m->rtc_wday_offset = (r[4] % 7 + 7 - g_date_time_get_day_of_week(t)) % 7;
+    g_date_time_unref(t);
+}
+
 static void rtc_arm(ExwordMachine *m)
 {
     static const int div[8] = { 0, 128, 512, 2048, 8192, 16384, 32768, 65536 };
     int pes = (m->rcr2 >> 4) & 7;
 
     if (div[pes]) {
-        timer_mod(m->rtc_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  (int64_t)div[pes] * 1000000000LL / 32768);
+        int64_t period = (int64_t)div[pes] * 1000000000LL / 32768;
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        timer_mod(m->rtc_timer, (now / period + 1) * period);
+    } else {
+        timer_del(m->rtc_timer);
+    }
+}
+
+static void rtc_carry_arm(ExwordMachine *m)
+{
+    timer_del(m->rtc_carry_timer);
+    if (m->rcr2 & 1) {
+        timer_mod(m->rtc_carry_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (1000000 - rtc_now(m) % 1000000) * 1000);
+    }
+}
+
+static void rtc_rcr1_irq(ExwordMachine *m)
+{
+    if ((m->rcr1 & 0x90) == 0x90) {
+        intr_raise(m, INTR_CUI);
+    } else {
+        intr_ack(m, INTR_CUI);
+    }
+    if ((m->rcr1 & 9) == 9) {
+        intr_raise(m, INTR_ALM);
+    } else {
+        intr_ack(m, INTR_ALM);
+    }
+}
+
+static void rtc_carry_cb(void *opaque)
+{
+    ExwordMachine *m = opaque;
+
+    if (m->rcr2 & 1) {
+        m->rcr1 |= 0x80;
+        rtc_rcr1_irq(m);
+        rtc_carry_arm(m);
     }
 }
 
@@ -2843,41 +2991,40 @@ static void rtc_cb(void *opaque)
 static uint64_t rtc_read(void *opaque, hwaddr off, unsigned size)
 {
     ExwordMachine *m = opaque;
-    int64_t us = m->rtc_base_us +
-                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000;
-    GDateTime *t = g_date_time_new_from_unix_utc(us / 1000000);
-    uint64_t r = 0;
-    int y = g_date_time_get_year(t);
+    uint16_t reg[8];
 
-    switch (off) {
-    case 0x00: r = (us % 1000000) * 128 / 1000000; break;
-    case 0x02: r = bcd(g_date_time_get_second(t)); break;
-    case 0x04: r = bcd(g_date_time_get_minute(t)); break;
-    case 0x06: r = bcd(g_date_time_get_hour(t)); break;
-    case 0x08: r = g_date_time_get_day_of_week(t) - 1; break;
-    case 0x0a: r = bcd(g_date_time_get_day_of_month(t)); break;
-    case 0x0c: r = bcd(g_date_time_get_month(t)); break;
-    case 0x0e: r = ((y / 1000) << 12) | (((y / 100) % 10) << 8) |
-                   (((y / 10) % 10) << 4) | (y % 10); break;
-    case 0x10: r = m->rsecar; break;
-    case 0x12: r = m->rminar; break;
-    case 0x14: r = m->rhar; break;
-    case 0x16: r = m->rwkar; break;
-    case 0x18: r = m->rdayar; break;
-    case 0x1a: r = m->rmonar; break;
-    case 0x1c: r = m->rcr1; break;
-    case 0x1e: r = m->rcr2; break;
-    case 0x20: r = m->ryrar; break;
-    case 0x24: r = m->rcr3; break;
+    if (off <= 0x0e && !(off & 1)) {
+        if (m->rcr2 & 1) {
+            rtc_snapshot(m, reg);
+            return reg[off / 2];
+        }
+        return m->rtc_stopped[off / 2];
     }
-    g_date_time_unref(t);
-    return r;
+    switch (off) {
+    case 0x10: return m->rsecar;
+    case 0x12: return m->rminar;
+    case 0x14: return m->rhar;
+    case 0x16: return m->rwkar;
+    case 0x18: return m->rdayar;
+    case 0x1a: return m->rmonar;
+    case 0x1c: return m->rcr1;
+    case 0x1e: return m->rcr2;
+    case 0x20: return m->ryrar;
+    case 0x24: return m->rcr3;
+    default: return 0;
+    }
 }
 
 static void rtc_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
     ExwordMachine *m = opaque;
 
+    if (off >= 2 && off <= 0x0e && !(off & 1)) {
+        if (!(m->rcr2 & 1)) {
+            m->rtc_stopped[off / 2] = v & (off == 0x0e ? 0xffff : 0xff);
+        }
+        return;
+    }
     switch (off) {
     case 0x10: m->rsecar = v; break;
     case 0x12: m->rminar = v; break;
@@ -2885,19 +3032,45 @@ static void rtc_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     case 0x16: m->rwkar = v; break;
     case 0x18: m->rdayar = v; break;
     case 0x1a: m->rmonar = v; break;
-    case 0x1c: m->rcr1 = v; break;
-    case 0x1e:
+    case 0x1c:
+        /* CF/AF are write-zero-to-clear; firmware writes 1 to preserve AF. */
+        m->rcr1 = (v & 0x18) | (m->rcr1 & v & 0x81);
+        rtc_rcr1_irq(m);
+        break;
+    case 0x1e: {
+        uint8_t old = m->rcr2;
+
         EXW_TRACE(LOG_UNIMP, "TRACE rtc rcr2=%x pc=%x\n", (unsigned)v, m->env->pc);
-        m->rcr2 = v;
+        if ((old & 1) && !(v & 1)) {
+            rtc_snapshot(m, m->rtc_stopped);
+        }
+        if (v & 2) {
+            if ((old & 1) && (v & 1)) {
+                rtc_snapshot(m, m->rtc_stopped);
+            }
+            m->rtc_stopped[0] = 0;
+            m->rcr1 &= ~0x80;
+            rtc_rcr1_irq(m);
+        }
+        if ((v & 1) && (!(old & 1) || (v & 2))) {
+            rtc_resume(m);
+        }
+        /* RESET and ADJ are self-clearing. Preserve the observed software
+         * ability to assert PEF for the standby wake path. */
+        m->rcr2 = v & ~6u;
         if (v & 0x80) {
             intr_raise(m, INTR_PRI);
         } else {
             intr_ack(m, INTR_PRI);
         }
-        if (!timer_pending(m->rtc_timer)) {
+        if ((old ^ v) & 0x70 || !timer_pending(m->rtc_timer)) {
             rtc_arm(m);
         }
+        if (((old ^ v) & 1) || (v & 2)) {
+            rtc_carry_arm(m);
+        }
         break;
+    }
     case 0x20: m->ryrar = v; break;
     case 0x24: m->rcr3 = v; break;
     }
@@ -4370,6 +4543,8 @@ static void exword_init(MachineState *machine)
     m->rcr2 = 0x09;
     m->rtc_base_us = g_get_real_time();
     m->rtc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_cb, m);
+    m->rtc_carry_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_carry_cb, m);
+    rtc_carry_arm(m);
     add_io(m, &m->io_ccn, &ccn_ops, "exword.ccn", 0x1f000000, 0x100, 5);
     memory_region_init_alias(&m->io_ccn_alias, NULL, "exword.ccn-alias",
                              &m->io_ccn, 0, 0x100);

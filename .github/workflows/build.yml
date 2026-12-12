@@ -2,7 +2,7 @@ name: Build ExQlem
 
 on:
   push:
-    branches: [main, feat/exword-fsi-audio]
+    branches: [main, feat/exword-fsi-audio, feat/exword-rtc-nand]
   pull_request:
     branches: [main]
   workflow_dispatch:
