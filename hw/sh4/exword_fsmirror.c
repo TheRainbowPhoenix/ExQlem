@@ -87,6 +87,23 @@ static const Hook hooks[] = {
     {0x40934, K_CLOSE, 0x2fe64f227ffc4411ull, "File_Close"},
 };
 
+/* Second ROM revision, verified against the supplied NOR dump. */
+static const Hook hooks_alt[] = {
+    {0x35eda, K_SUCCESS, 0x4f227ff0bf6764f3ull, "nand_check_a"},
+    {0x361e2, K_SUCCESS, 0x2fb62fc62fd62fe6ull, "nand_check_b"},
+    {0x418a8, K_SUCCESS, 0x2fe64f227ffc2f42ull, "nand_check_c"},
+    {0x3d4de, K_SUCCESS, 0x4f227ff01f512f42ull, "sysram_check"},
+    {0x40be8, K_OPEN, 0x2fe64f22937d3f3cull, "File_Open"},
+    {0x408f2, K_FIND_FIRST, 0x2fc62fd62fe64f22ull, "File_FindFirst"},
+    {0x40a6c, K_FIND_NEXT, 0x2fd62fe64f227ff4ull, "File_FindNext"},
+    {0x40b12, K_FIND_CLOSE, 0x2fe64f227ffc4411ull, "File_FindClose"},
+    {0x40d3e, K_READ, 0x2fd62fe64f227ff0ull, "File_Read"},
+    {0x40f7e, K_WRITE, 0x2fd62fe64f227ff0ull, "File_Write"},
+    {0x41028, K_SEEK, 0x2fe64f227ff81f51ull, "File_Seek"},
+    {0x4119c, K_SIZE, 0x2fe64f227ffc4411ull, "File_Size"},
+    {0x41238, K_CLOSE, 0x2fe64f227ffc4411ull, "File_Close"},
+};
+
 typedef struct {
     uint32_t handle;
     int fd;
@@ -100,6 +117,7 @@ typedef struct {
 
 typedef struct {
     MemoryRegion mmio, shadow;
+    const Hook *hooks;
     char *dir, *overlay;
     uint32_t ret_stub; /* guest address of "rts; nop" */
     uint32_t next_handle;
@@ -350,7 +368,6 @@ static void collect(GPtrArray *out, const char *dir, const char *pattern)
             g_autofree char *b = g_path_get_basename(g_ptr_array_index(out, i));
 
             if (!g_ascii_strcasecmp(b, e)) {
-                g_free(g_ptr_array_index(out, i));
                 g_ptr_array_remove_index(out, i);
                 break;
             }
@@ -502,7 +519,7 @@ static bool do_file(FsMirror *f, CPUState *cs, CPUSH4State *env, HookKind k)
 
 static bool run_hook(FsMirror *f, CPUState *cs, CPUSH4State *env, unsigned id)
 {
-    switch (hooks[id].kind) {
+    switch (f->hooks[id].kind) {
     case K_SUCCESS:
         env->gregs[0] = 0;
         return true;
@@ -515,7 +532,7 @@ static bool run_hook(FsMirror *f, CPUState *cs, CPUSH4State *env, unsigned id)
     case K_FIND_CLOSE:
         return do_find_close(f, env);
     default:
-        return do_file(f, cs, env, hooks[id].kind);
+        return do_file(f, cs, env, f->hooks[id].kind);
     }
 }
 
@@ -533,7 +550,7 @@ static uint64_t fsm_read(void *opaque, hwaddr off, unsigned size)
     if (run_hook(f, cs, cpu_env(cs), id)) {
         return f->ret_stub;
     }
-    return FSM_SHADOW_VADDR + (hooks[id].rom_off - FSM_WIN_START);
+    return FSM_SHADOW_VADDR + (f->hooks[id].rom_off - FSM_WIN_START);
 }
 
 static void fsm_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
@@ -575,30 +592,76 @@ static void patch_stub(uint8_t *rom, uint32_t a, uint32_t literal)
     stl_be_p(rom + lit, literal);
 }
 
+static bool profile_matches(const uint8_t *rom, const Hook *profile)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(hooks); i++) {
+        if (ldq_be_p(rom + profile[i].rom_off) != profile[i].sig) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Optional bring-up bypasses, not hardware emulation. Only the second
+ * profile is supported. Check every original instruction before writing. */
+static bool boot_compat(uint8_t *rom, Error **errp)
+{
+    static const struct { uint32_t off, expected; } checks[] = {
+        {0x3d558, 0x4f227ff0}, {0x41734, 0x2fe64f22},
+        {0x4179a, 0x2fe64f22}, {0x41b56, 0x4f227ffc},
+    };
+    if (lduw_be_p(rom + 0x20a80) != 0x001b) {
+        error_setg(errp, "fsmirror: boot compatibility SLEEP signature mismatch");
+        return false;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(checks); i++) {
+        if (ldl_be_p(rom + checks[i].off) != checks[i].expected) {
+            error_setg(errp, "fsmirror: boot compatibility signature mismatch at %x",
+                       checks[i].off);
+            return false;
+        }
+    }
+    put16(rom + 0x20a80, 0x0009);
+    for (unsigned i = 0; i < ARRAY_SIZE(checks); i++) {
+        stl_be_p(rom + checks[i].off, 0x000be000);
+    }
+    return true;
+}
+
 bool exw_fsmirror_install(MemoryRegion *sysmem, uint8_t *rom, size_t rom_len, const char *dir,
                           const char *overlay, Error **errp)
 {
     FsMirror *f;
+    const Hook *profile;
     uint8_t *sh;
 
     if (rom_len < FSM_WIN_END) {
         error_setg(errp, "fsmirror: ROM image too small");
         return false;
     }
-    for (unsigned i = 0; i < ARRAY_SIZE(hooks); i++) {
-        if (ldq_be_p(rom + hooks[i].rom_off) != hooks[i].sig) {
-            error_setg(errp,
-                       "fsmirror: %s at ROM offset 0x%x does not match the "
-                       "XD-A8500 ROM the hook table was written for",
-                       hooks[i].name, hooks[i].rom_off);
-            return false;
-        }
+    if (profile_matches(rom, hooks)) {
+        profile = hooks;
+    } else if (profile_matches(rom, hooks_alt)) {
+        profile = hooks_alt;
+    } else {
+        error_setg(errp, "fsmirror: ROM does not match a supported hook profile");
+        return false;
     }
     if (!g_file_test(dir, G_FILE_TEST_IS_DIR)) {
         error_setg(errp, "fsmirror: %s is not a directory", dir);
         return false;
     }
+    if (getenv("EXW_FSM_BOOT_COMPAT")) {
+        if (profile != hooks_alt) {
+            error_setg(errp, "fsmirror: boot compatibility requires the second ROM profile");
+            return false;
+        }
+        if (!boot_compat(rom, errp)) {
+            return false;
+        }
+    }
     f = g_new0(FsMirror, 1);
+    f->hooks = profile;
     f->dir = g_strdup(dir);
     f->overlay = g_strdup(overlay);
     f->trace = getenv("EXW_FSM_TRACE") != NULL;
@@ -617,7 +680,7 @@ bool exw_fsmirror_install(MemoryRegion *sysmem, uint8_t *rom, size_t rom_len, co
     memory_region_add_subregion(sysmem, FSM_MMIO_BASE, &f->mmio);
 
     for (unsigned i = 0; i < ARRAY_SIZE(hooks); i++) {
-        patch_stub(rom, hooks[i].rom_off, FSM_MMIO_VADDR + 4 * i);
+        patch_stub(rom, profile[i].rom_off, FSM_MMIO_VADDR + 4 * i);
     }
     return true;
 }

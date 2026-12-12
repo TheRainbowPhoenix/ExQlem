@@ -108,3 +108,24 @@ hooks `execute_instruction`. Corrected result for the Yamero run (DSP0, `SPU_PAC
 * Still open: no output reaches FSI. DSP0 performs no bus-through or FSI IO in these runs, so the PCM
   hand-off (X output ring -> DMA -> SH4, or DSP0 -> DSP1) is not yet identified, and the refill after the
   ring wraps is not requested.
+
+## DSP0 ring refill (flag-free model)
+
+Findings from tracing the iDEC2 stream decoder on DSP0:
+
+- DMA channel 0 writes 0x40 words (TCR 0x30 = 0xc0 source bytes, three bytes per 24-bit word, most
+  significant first) at the DAR the firmware programmed. The firmware resets its input ring to its
+  start (PM 0x18dd) whenever the ring drains and rewrites DAR to the ring start before each refill, so
+  the model must use DAR as programmed. An earlier model that kept its own write pointer made the
+  decoder read chunk 1 twice and fail with -203 (CRC mismatch) on frame 2.
+- The refill check (PM 0x04f0) asks for ring capacity minus fill >= 0x100 bytes, i.e. the ring is
+  refilled only when completely drained; fill is counted in bytes (0xc0 per chunk). The byte unpacker
+  (PM 0xb2b) moves ring words into a 0x100-byte buffer and the decoder (PM 0xca7 -> 0xa59) runs only
+  when 0x100 bytes are available; -200/-100 mean "need more data", other negative codes post
+  message 0x080084.
+- With this model DSP0 decodes consecutive frames (1af3 twice, 2331 six times in a Yamero run) with no
+  error and the position reply moves to state 2.
+- Open: after frame 2 the decoder's output-pending flag (value 0x300) never clears. PM 0xb05 copies
+  PCM into an output ring and the output stream handler (event 3, PM 0x057a) should start a DMA that
+  drains it, but no output stream is ever started, so decoding stops after four input chunks and
+  nothing reaches DSP1 or the FSI.

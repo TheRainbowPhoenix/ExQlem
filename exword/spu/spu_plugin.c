@@ -313,9 +313,10 @@ static void calculate_clock_rates(uint64_t *cpu, uint64_t *spu)
 /* All workers are stopped before applying ordered effects to guest memory. */
 
 /* DSP DMA channel c (IO 0xff80 + 8c: SBAR SAR DBAR DAR TCR SHPRI CHCR; ring LSA/LEA at
- * 0xffa0 + 4c). Observed ROM use: SBAR = ring base >> 8, SAR = low 24 bits of the current
- * SDRAM byte address, DAR = byte offset in the core window (X words live at +0x40000),
- * LSA/LEA bound the destination ring, TCR counts 24-bit words filled from packed bytes.
+ * 0xffa0 + 4c). DAR is used exactly as programmed: the firmware resets its ring and rewrites DAR
+ * to the ring start before each refill. Observed ROM use: SBAR = ring base >> 8, SAR = low 24 bits
+ * of the current SDRAM byte address, DAR = byte offset in the core window (X words live at
+ * +0x40000), LSA/LEA bound the destination ring, TCR counts 24-bit words filled from packed bytes.
  * Completion is immediate: TE (CHCR bit 1) is set and DE cleared. Semantics are inferred. */
 static void dsp_dma(unsigned i, unsigned c)
 {
@@ -326,15 +327,6 @@ static void dsp_dma(unsigned i, unsigned c)
     unsigned chcr = spu_get(d, SPU_IO, r + 6);
     unsigned lsa = spu_get(d, SPU_IO, 0xffa0 + 4 * c), lea = spu_get(d, SPU_IO, 0xffa1 + 4 * c);
     uint32_t base = 0xfe200000 + i * 0x100000;
-    /* Ring mode: the engine keeps its own write position inside LSA..LEA; the firmware reprograms
-     * DAR with the ring start before each refill, so continue where the last transfer ended. */
-    static unsigned ring_dar[2][3], ring_first[2][3];
-    if (lea && getenv("SPU_RINGPTR") == NULL) {
-        if (ring_first[i][c] == dar && ring_dar[i][c])
-            dar = ring_dar[i][c];
-        else
-            ring_first[i][c] = dar;
-    }
     if (getenv("SPU_TRACE"))
         fprintf(stderr,
                 "SPU: dsp%u dma%u sbar=%06x sar=%06x dar=%06x tcr=%x chcr=%06x ring=%x-%x\n", i, c,
@@ -342,22 +334,13 @@ static void dsp_dma(unsigned i, unsigned c)
     if (sbar && tcr && dar >= offsets[1] && dar < offsets[1] + sizes[1] && tcr < 0x10000) {
         uint32_t src = ((sbar >> 16) << 24) | (sar & 0xffffff);
         unsigned nbytes = tcr * 4, nwords = nbytes / 3, advance = nbytes;
-        /* Debug: also stage the rest of the ring (the source stream is contiguous, so the
-         * firmware's own later refills rewrite identical words). */
-        if (getenv("SPU_PREFILL") && lea && dar - offsets[1] < lea &&
-            (lea - (dar - offsets[1])) / 4 > nwords) {
-            nwords = (lea - (dar - offsets[1])) / 4;
-            nbytes = nwords * 3;
-        }
         uint8_t *tmp = malloc(nbytes);
         if (tmp && read_physical_buffer(src, nbytes)) {
             memcpy(tmp, buf->data, nbytes);
             for (unsigned k = 0; k < nwords; k++) {
-                static int pack = -1;
-                if (pack < 0)
-                    pack = getenv("SPU_PACK") ? atoi(getenv("SPU_PACK")) : 0;
-                unsigned b0 = tmp[3 * k], b1 = tmp[3 * k + 1], b2 = tmp[3 * k + 2];
-                unsigned v = pack == 1 ? (b2 << 16 | b1 << 8 | b0) : (b0 << 16 | b1 << 8 | b2);
+                /* Three source bytes per 24-bit word, most significant first (the other byte order
+                 * fails the stream's CRC; 4-byte-per-word packing fails it too). */
+                unsigned v = tmp[3 * k] << 16 | tmp[3 * k + 1] << 8 | tmp[3 * k + 2];
                 unsigned idx = (dar - offsets[1]) / 4;
                 spu_set(d, SPU_X, idx, v);
                 write_physical_word(base + dar, 4, v << 8);
@@ -370,29 +353,11 @@ static void dsp_dma(unsigned i, unsigned c)
         free(tmp);
         spu_set(d, SPU_IO, r + 1, sar);
         spu_set(d, SPU_IO, r + 3, dar);
-        ring_dar[i][c] = dar;
     }
     spu_set(d, SPU_IO, r + 4, 0);
     spu_set(d, SPU_IO, r + 6, (chcr & ~1u) | 2);
     if (mailbox_irq) {
         spu_set(d, SPU_IO, 0xff4b, 1u << (4 * c));
-        if (getenv("SPU_HACK21") && c == 0) {
-            spu_irq_route(d, 21 - i, 2);
-            spu_set(d, SPU_IO, 0xff10 + i,
-                    (spu_get(d, SPU_IO, 0xff10 + i) & ~0x700000u) | 0x200000u);
-            spu_set(d, SPU_IO, 0xff4b, 1u << (21 - i));
-        }
-        if (getenv("SPU_PCTRACE") && c == 0) {
-            static const unsigned hs[] = {0xae,   0x1e1,  0x4fc,  0x57a, 0xb99,  0x1492,
-                                          0x1394, 0x1462, 0x123e, 0x21e, 0x0d90, 0x0daa};
-            for (unsigned k = 0; k < 20000; k++) {
-                spu_run(d, 1);
-                unsigned pc = spu_stat(d, SPU_PC);
-                for (unsigned h = 0; h < sizeof hs / sizeof *hs; h++)
-                    if (pc == hs[h])
-                        fprintf(stderr, "SPU: hit %04x step %u\n", pc, k);
-            }
-        }
         if (getenv("SPU_TRACE"))
             fprintf(stderr,
                     "SPU: dsp%u dma%u done, irq entries so far %" PRIu64 " masks %06x %06x\n", i, c,
