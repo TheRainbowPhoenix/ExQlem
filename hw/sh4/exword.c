@@ -2365,13 +2365,17 @@ static void adc_update_int(ExwordMachine *m)
 
 static void adc_convert(ExwordMachine *m, int first, int last)
 {
+    unsigned unit = (m->adc_ust & 0x8000) ? 1 : 0;
+
     for (int ch = first; ch <= last; ch++) {
         float v = m->adc_vin[ch & 3];
         int code = (int)(v / 3.3f * 1024.0f + 0.5f);
         code = code < 0 ? 0 : code > 1023 ? 1023 : code;
         m->adc_addr[ch & 3] = code << 6;
     }
-    m->adc_csr[(m->adc_ust & 0x8000) ? 1 : 0] |= ADC_ADF;
+    /* The synchronous conversion is complete; firmware polls ADST. */
+    m->adc_csr[unit] &= ~ADC_ADST;
+    m->adc_csr[unit] |= ADC_ADF;
     adc_update_int(m);
 }
 
