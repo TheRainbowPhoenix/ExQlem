@@ -2962,9 +2962,9 @@ static void rtc_rcr1_irq(ExwordMachine *m)
         intr_ack(m, INTR_CUI);
     }
     if ((m->rcr1 & 9) == 9) {
-        intr_raise(m, INTR_ALM);
+        intr_raise(m, INTR_ALI);
     } else {
-        intr_ack(m, INTR_ALM);
+        intr_ack(m, INTR_ALI);
     }
 }
 
