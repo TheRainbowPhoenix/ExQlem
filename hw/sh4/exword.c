@@ -1564,29 +1564,48 @@ static void nand_done(ExwordMachine *m)
     m->fl[0x18 / 4] &= ~0xf180u;
 }
 
-/* Inverse of the firmware's sector -> FLADR/FLADR2 encoding (8004a9b8):
- *   class 6: FLADR = (s&0xffff0)<<12 | (s&15)*0x210,  FLADR2 = s>>20
- *   class 5: FLADR = (s&0x7fff8)<<13 | (s&7)*0x21b,   FLADR2 = s>>19
- *   other  : FLADR = (s&0x3fffc)<<14 | (s&3)*0x210,   FLADR2 = s>>18
- * +0x200 in the column selects the spare part of that sector. */
-static uint64_t nand_sector(ExwordMachine *m, bool *spare)
+/* In CY443, sector-access commands (8004cb2e/8004c5d4) set
+ * FLADR directly to the logical 512-byte sector. Command-access
+ * (8004c6ea) uses the NAND row/column and FLADR2 at +0x3c.
+ * Erase (8004d004) puts the page number, without a column, in FLADR. */
+static unsigned nand_page_shift(ExwordMachine *m)
 {
-    unsigned sh = m->nand_class == 6 ? 4 : m->nand_class == 5 ? 3 : 2;
-    unsigned stride = m->nand_class == 5 ? 0x21b : 0x210;
-    uint64_t page = (m->fl[3] >> 16) | ((uint64_t)(m->fl[4] & 0xff) << 16);
-    unsigned col = m->fl[3] & 0xffff;
-
-    if (spare) {
-        *spare = (col % stride) >= 0x200;
+    switch (m->nand_class) {
+    case 10: return 5;
+    case 6: case 7: case 8: return 4;
+    case 5: case 9: return 3;
+    default: return 2;
     }
-    return (page << sh) + col / stride;
+}
+
+static uint64_t nand_row(ExwordMachine *m)
+{
+    return (m->fl[3] >> 16) | ((uint64_t)(m->fl[0x3c / 4] & 0xff) << 16);
+}
+
+/* Raw command access is initially supported for the 528-byte interleaved
+ * geometry. The class-10 on-chip-ECC format uses 16 KiB + 64 bytes instead. */
+static unsigned nand_raw_stride(ExwordMachine *m)
+{
+    return m->nand_class == 5 || m->nand_class == 8 || m->nand_class == 9 ?
+           0x21b : NAND_SSZ;
+}
+
+static uint64_t nand_sector(ExwordMachine *m, bool command)
+{
+    if (!command) {
+        return m->fl[3];
+    }
+    return (nand_row(m) << nand_page_shift(m)) +
+           (m->fl[3] & 0xffff) / nand_raw_stride(m);
 }
 
 static void nand_start(ExwordMachine *m)
 {
     uint32_t cdr = m->fl[2], dcr = m->fl[1];
     uint8_t c1 = cdr & 0xff, c2 = (cdr >> 8) & 0xff;
-    uint64_t sec = nand_sector(m, NULL);
+    bool command = (dcr & 0x04000000) != 0;
+    uint64_t sec = nand_sector(m, command);
     int64_t addr = sec * NAND_SSZ;
     unsigned n = dcr & 0xff;
     int64_t size = nand_size(m);
@@ -1601,7 +1620,8 @@ static void nand_start(ExwordMachine *m)
         n = (m->fl[5] & 0xffff) / 0x220; /* command access: FLDTCNTR */
     }
     EXW_TRACE(LOG_UNIMP, "TRACE nand cmd=%02x/%02x dcr=%x adr=%x/%x n=%u\n",
-              c1, c2, dcr, m->fl[3], m->fl[4], n);
+              c1, c2, dcr, m->fl[3], m->fl[0x3c / 4], n);
+    m->fl[0x20 / 4] = 0;
 
     if (c1 == 0x90 && (m->fl[0] & 0x10)) { /* CE1: nothing fitted */
         m->fl[4] = 0;
@@ -1610,11 +1630,18 @@ static void nand_start(ExwordMachine *m)
         m->nand_s = g_malloc0(1);
         m->nand_mlen = 8;
     } else if (c1 == 0x90) {
-        m->fl[4] = (uint32_t)(m->nand_id >> 8);      /* first four ID bytes */
-        /* the stock probe (8004d3a6) fetches 6 ID bytes through the FIFO */
+        /* The direct ID command (8004dc0c/8004dc9a) consumes bytes from
+         * FLDATAR least significant first; FIFO ID reads are big-endian.
+         * The factory probe toggles FLNANDON to check the fifth ID byte. */
+        uint8_t id5 = m->nand_id & 0xff;
         m->nand_mode = 1;
         m->nand_m = g_malloc0(8);
         stq_be_p(m->nand_m, (uint64_t)m->nand_id << 24);
+        m->fl[4] = ldl_le_p(m->nand_m);
+        if ((m->nand_id >> 32) != 0x98 || ((m->nand_id >> 24) & 0xff) != 0xd7) {
+            id5 = (id5 & 0x7f) | ((m->fl[0x9c / 4] & 1) ? 0x80 : 0);
+        }
+        m->fl[0x20 / 4] = (uint32_t)id5 << 24;
         m->nand_s = g_malloc0(1);
         m->nand_mlen = 8;
     } else if (c1 == 0x70) {
@@ -1649,7 +1676,8 @@ static void nand_start(ExwordMachine *m)
         return;
     } else if (c1 == 0x60 && c2 == 0xd0) {
         uint64_t bsz = m->nand_spb * NAND_SSZ;
-        int64_t b0 = (sec / m->nand_spb) * bsz;
+        uint64_t erase_sec = (uint64_t)m->fl[3] << nand_page_shift(m);
+        int64_t b0 = (erase_sec / m->nand_spb) * bsz;
         uint8_t *ff = g_malloc(bsz);
 
         memset(ff, 0xff, bsz);

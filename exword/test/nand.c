@@ -14,14 +14,14 @@ static int wait_end(void)
     for (int i = 0; i < 1000000; i++) { if (FLTRCR & 2) return 0; }
     return -1;
 }
-static void setadr(u32 s)   /* class 5 sector encoding (8004a9b8): A8500 */
+static void setadr(u32 s)   /* CY443 sector access is linear, not row/column */
 {
-    FL(0x0c) = ((s & 0x7fff8) << 13) | ((s & 7) * 0x21b);
-    FL(0x10) = (s >> 19) & 0xff;
+    FL(0x0c) = s;
+    FL(0x3c) = 0;
 }
 static void cmd1(u32 cdr, u32 dcr)
 {
-    clr(); FL(0) = 0x201; FL(8) = cdr; FL(4) = dcr; FL(0x0c) = 0; FL(0x10) = 0; FL(0x14) = 4; go(); wait_end();
+    clr(); FL(0) = 0x201; FL(8) = cdr; FL(4) = dcr; FL(0x0c) = 0; FL(0x3c) = 0; FL(0x14) = 4; go(); wait_end();
 }
 static int rd(u32 s, u32 n, u32 *m, u32 *sp)
 {
@@ -53,7 +53,7 @@ static int wr(u32 s, u32 n, u32 *m, u32 *sp)
 }
 static int erase(u32 s)
 {
-    clr(); FL(0) = 0x201; FL(8) = 0xd060; FL(4) = 0x051b0000; setadr(s); FL(0x14) = 0; go();
+    clr(); FL(0) = 0x201; FL(8) = 0xd060; FL(4) = 0x051b0000; FL(0x0c) = s >> 3; FL(0x3c) = 0; FL(0x14) = 0; go();
     return wait_end();
 }
 /* CY443 uses channels 0 and 1 concurrently, with 16-byte requests
@@ -93,8 +93,11 @@ void _main(void)
     puts_("NAND READY\n");
     cmd1(0xff, 0x00010000);
     check("reset done", FLTRCR & 2);
-    cmd1(0x90, 0x84110000);
-    check("read id", FL(0x10) == 0xecda1095);
+    cmd1(0x90, 0x01110000);
+    check("read direct id", FL(0x10) == 0x9510daec);
+    check("fifth id byte", (FL(0x20) >> 24) == 0x44);
+    cmd1(0x90, 0x06110000);
+    check("read fifo id", FL(0x24) == 0xecda1095 && (FL(0x24) >> 24) == 0x44);
     cmd1(0x70, 0x84110000);
     check("status ready", (FL(0x10) >> 24) & 0x40);
     check("read sector 5", rd(5, 1, mb, sb) == 0);
