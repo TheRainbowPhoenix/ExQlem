@@ -433,7 +433,7 @@ static uint32_t read_memory(Core *d, unsigned sp, unsigned a)
     d->reads[sp]++;
     if (sp == IO) {
         uint32_t rv = io_read(d, a);
-        if (spu_io_trace > 0 && a >= 0xff40) {
+        if (spu_io_trace > 0 && (a >= 0xff40 || (a >= 0xff10 && a < 0xff12))) {
             spu_io_trace--;
             fprintf(stderr, "SPU: io read %04x = %06x at pc %04x\n", a, rv, d->pc);
         }
@@ -1504,8 +1504,42 @@ static int execute_mac_with_pending_products(Core *d, uint32_t w, Writes *out)
     return 0;
 }
 /* Fetch, resolve redirects, read operands, land the previous MAC, then commit. */
+static void pc_hit(Core *d)
+{
+    static const unsigned hits[] = {
+        0xc3a,  0xcd0,  0xcda,  0xd03, 0xd09, 0xd14, 0xc97,  0x1394, 0x1492, 0x42f,
+        0x634,  0x17c4, 0x9ac,  0xb05, 0xb2b, 0xb85, 0x95a,  0x123e, 0xd39,  0xd61,
+        0xd7b,  0xd86,  0xd90,  0xdaa, 0xb99, 0xbf2, 0xc49,  0xca7,  0xd13,  0xba8,
+        0xbc7,  0xbec,  0xc47,  0xc03, 0xc11, 0xae6, 0x9de,  0xa0e,  0xa59,  0xaa0,
+        0x1af3, 0x282b, 0x18fb, 0x4fc, 0x57a, 0x1e1, 0x2331, 0x6c5,  0x7e3};
+    static unsigned char seen[4][0x4000];
+    static Core *cores[4];
+    unsigned ci = 0;
+    while (ci < 3 && cores[ci] && cores[ci] != d)
+        ci++;
+    cores[ci] = d;
+    static int on = -1;
+    if (on < 0)
+        on = getenv("SPU_PCHITS") != NULL;
+    static unsigned long cnt[4][0x4000];
+    if (on && d->pc < 0x4000)
+        for (unsigned h = 0; h < sizeof hits / sizeof *hits; h++)
+            if (hits[h] == d->pc) {
+                unsigned long n = ++cnt[ci][d->pc];
+                unsigned long p = 1;
+                while (p < n)
+                    p *= 10;
+                if (p != n)
+                    break;
+                seen[ci][d->pc] = 1;
+                fprintf(stderr, "SPU: core#%u (dsp0=%d) hit pc %04x x%lu\n", ci,
+                        d->prog[0x1f9c].word == 0x3c800000, d->pc, n);
+            }
+}
+
 static int execute_instruction(Core *d)
 {
+    pc_hit(d);
     unsigned pc = d->pc;
     if (pc >= NP) {
         fault_core(d, 9);

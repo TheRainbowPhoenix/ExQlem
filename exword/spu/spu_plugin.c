@@ -163,6 +163,15 @@ static void log_core_stats(unsigned i)
 static void reset_core(unsigned i)
 {
     log_core_stats(i);
+    if (w[i].core && getenv("SPU_XDUMP")) {
+        unsigned xa = strtoul(getenv("SPU_XDUMP"), NULL, 0), xn = 64;
+        for (unsigned k = 0; k < xn; k++) {
+            if (k % 8 == 0)
+                fprintf(stderr, "%sSPU: DSP%u X %04x:", k ? "\n" : "", i, xa + k);
+            fprintf(stderr, " %06x", spu_get(w[i].core, SPU_X, xa + k));
+        }
+        fputc('\n', stderr);
+    }
     if (w[i].core)
         fprintf(stderr, "SPU: DSP%u irq entries %" PRIu64 "\n", i, spu_irq_entries(w[i].core));
     if (w[i].core) {
@@ -245,6 +254,9 @@ static void start_core(unsigned i)
             spu_load(d, r - 1, p, sizes[r] / 4);
     }
     free(p);
+    /* SPUSTS resets to 0x300000 (CPU73050 model); DSP firmware polls bits 22:20. */
+    if (!read_physical_word(host_io_address(i, 0xff5d), 4) && !getenv("SPU_NO_STS"))
+        write_physical_word(host_io_address(i, 0xff5d), 4, 0x300000);
     for (unsigned a = 0xff00; a <= 0xffa9; a++)
         if (is_mapped_io(a))
             spu_set(d, SPU_IO, a,
@@ -254,9 +266,10 @@ static void start_core(unsigned i)
         spu_start_pc(d, pc);
     if (mailbox_irq) {
         spu_irq_route(d, 16, 3);
-        /* DMA-complete event: unmasked by the stock firmware in IEMASKD (bit 21 on DSP0,
-         * bit 20 on DSP1) and serviced by the vector-2 entry (PM 0x1fa1). */
-        spu_irq_route(d, 21 - i, getenv("SPU_DMA_VEC") ? atoi(getenv("SPU_DMA_VEC")) : 2);
+        /* DMA channel c completes as IEVENT bit 4*c, serviced by the same vector-3 entry
+         * (PM 0x1fa3, handler 0x14da) as the mailbox. */
+        for (unsigned c = 0; c < 3; c++)
+            spu_irq_route(d, 4 * c, 3);
     }
     if (i == fsi_core) {
         spu_fsi_map(d, fsi_base);
@@ -313,18 +326,38 @@ static void dsp_dma(unsigned i, unsigned c)
     unsigned chcr = spu_get(d, SPU_IO, r + 6);
     unsigned lsa = spu_get(d, SPU_IO, 0xffa0 + 4 * c), lea = spu_get(d, SPU_IO, 0xffa1 + 4 * c);
     uint32_t base = 0xfe200000 + i * 0x100000;
+    /* Ring mode: the engine keeps its own write position inside LSA..LEA; the firmware reprograms
+     * DAR with the ring start before each refill, so continue where the last transfer ended. */
+    static unsigned ring_dar[2][3], ring_first[2][3];
+    if (lea && getenv("SPU_RINGPTR") == NULL) {
+        if (ring_first[i][c] == dar && ring_dar[i][c])
+            dar = ring_dar[i][c];
+        else
+            ring_first[i][c] = dar;
+    }
     if (getenv("SPU_TRACE"))
         fprintf(stderr,
                 "SPU: dsp%u dma%u sbar=%06x sar=%06x dar=%06x tcr=%x chcr=%06x ring=%x-%x\n", i, c,
                 sbar, sar, dar, tcr, chcr, lsa, lea);
     if (sbar && tcr && dar >= offsets[1] && dar < offsets[1] + sizes[1] && tcr < 0x10000) {
         uint32_t src = ((sbar >> 16) << 24) | (sar & 0xffffff);
-        unsigned nbytes = tcr * 3;
+        unsigned nbytes = tcr * 4, nwords = nbytes / 3, advance = nbytes;
+        /* Debug: also stage the rest of the ring (the source stream is contiguous, so the
+         * firmware's own later refills rewrite identical words). */
+        if (getenv("SPU_PREFILL") && lea && dar - offsets[1] < lea &&
+            (lea - (dar - offsets[1])) / 4 > nwords) {
+            nwords = (lea - (dar - offsets[1])) / 4;
+            nbytes = nwords * 3;
+        }
         uint8_t *tmp = malloc(nbytes);
         if (tmp && read_physical_buffer(src, nbytes)) {
             memcpy(tmp, buf->data, nbytes);
-            for (unsigned k = 0; k < tcr; k++) {
-                unsigned v = tmp[3 * k] << 16 | tmp[3 * k + 1] << 8 | tmp[3 * k + 2];
+            for (unsigned k = 0; k < nwords; k++) {
+                static int pack = -1;
+                if (pack < 0)
+                    pack = getenv("SPU_PACK") ? atoi(getenv("SPU_PACK")) : 0;
+                unsigned b0 = tmp[3 * k], b1 = tmp[3 * k + 1], b2 = tmp[3 * k + 2];
+                unsigned v = pack == 1 ? (b2 << 16 | b1 << 8 | b0) : (b0 << 16 | b1 << 8 | b2);
                 unsigned idx = (dar - offsets[1]) / 4;
                 spu_set(d, SPU_X, idx, v);
                 write_physical_word(base + dar, 4, v << 8);
@@ -332,27 +365,32 @@ static void dsp_dma(unsigned i, unsigned c)
                 if (lea && dar - offsets[1] >= lea)
                     dar = offsets[1] + lsa;
             }
-            sar = (sar + nbytes) & 0xffffff;
+            sar = (sar + advance) & 0xffffff;
         }
         free(tmp);
         spu_set(d, SPU_IO, r + 1, sar);
         spu_set(d, SPU_IO, r + 3, dar);
+        ring_dar[i][c] = dar;
     }
     spu_set(d, SPU_IO, r + 4, 0);
     spu_set(d, SPU_IO, r + 6, (chcr & ~1u) | 2);
-    if (mailbox_irq && c != 2) {
-        spu_set(d, SPU_IO, 0xff4b, 1u << (21 - i));
-        static int pctrace_done;
-        if (getenv("SPU_PCTRACE") && !pctrace_done++) {
-            unsigned last = ~0u;
-            spu_io_trace = 400;
-            for (unsigned k = 0; k < 3000; k++) {
+    if (mailbox_irq) {
+        spu_set(d, SPU_IO, 0xff4b, 1u << (4 * c));
+        if (getenv("SPU_HACK21") && c == 0) {
+            spu_irq_route(d, 21 - i, 2);
+            spu_set(d, SPU_IO, 0xff10 + i,
+                    (spu_get(d, SPU_IO, 0xff10 + i) & ~0x700000u) | 0x200000u);
+            spu_set(d, SPU_IO, 0xff4b, 1u << (21 - i));
+        }
+        if (getenv("SPU_PCTRACE") && c == 0) {
+            static const unsigned hs[] = {0xae,   0x1e1,  0x4fc,  0x57a, 0xb99,  0x1492,
+                                          0x1394, 0x1462, 0x123e, 0x21e, 0x0d90, 0x0daa};
+            for (unsigned k = 0; k < 20000; k++) {
                 spu_run(d, 1);
                 unsigned pc = spu_stat(d, SPU_PC);
-                if (pc != last + 1 && pc != last)
-                    fprintf(stderr, "SPU: pc %04x (step %u stop %u)\n", pc, k,
-                            (unsigned)spu_stat(d, SPU_STOP));
-                last = pc;
+                for (unsigned h = 0; h < sizeof hs / sizeof *hs; h++)
+                    if (pc == hs[h])
+                        fprintf(stderr, "SPU: hit %04x step %u\n", pc, k);
             }
         }
         if (getenv("SPU_TRACE"))
