@@ -60,7 +60,7 @@ def main():
     if os.path.isfile(a.qemu): a.qemu = os.path.abspath(a.qemu)
     if not a.tests:
         a.tests = (['serial', 'ubc', 'btu', 'sd', 'fat', 'norfl'] if a.machine == 'classpad' else
-                   ['serial', 'ubc', 'btu', 'usb', 'sd', 'nor', 'fat', 'norfl', 'nand'])
+                   ['serial', 'ubc', 'btu', 'usb', 'sd', 'nor', 'fat', 'norfl', 'nand', 'rtc'])
     bad = 0
     temp = tempfile.TemporaryDirectory(prefix='exqlem-selftest-')
     root = Path(temp.name)

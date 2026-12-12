@@ -479,7 +479,7 @@ jobs:
             --entrypoint /bin/sh "$SH_IMAGE" \
             -ec 'sh-elf-gcc --version; sh build.sh; sh-elf-readelf -h serial.elf'
           mkdir -p .cache/sh-selftests
-          for t in serial ubc btu usb sd nor fat norfl nand cp; do
+          for t in serial ubc btu usb sd nor fat norfl nand rtc cp; do
             cp "exword/test/$t.elf" .cache/sh-selftests/
           done
 
@@ -488,7 +488,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import struct
-          for name in 'serial ubc btu usb sd nor fat norfl nand cp'.split():
+          for name in 'serial ubc btu usb sd nor fat norfl nand rtc cp'.split():
               p = Path('.cache/sh-selftests') / (name + '.elf')
               d = p.read_bytes()
               assert d[:6] == b'\x7fELF\x01\x02', p
@@ -643,7 +643,7 @@ jobs:
         shell: pwsh
         run: |
           $qemu = 'artifacts/exqlem/ExQlem-windows-x86_64/bin/qemu-system-sh4eb.exe'
-          python exword/tools/selftest.py --qemu $qemu serial ubc btu usb sd nor norfl nand
+          python exword/tools/selftest.py --qemu $qemu serial ubc btu usb sd nor norfl nand rtc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Self-tests (classpad)
         shell: pwsh

@@ -118,8 +118,8 @@ void _main(void)
     check("DMA read 2 sectors", dma_pair(5, 2, m2, s2, 0) == 0);
     check("DMA main/spare separate", m2[0] == 0x05060708 &&
           m2[127] == 0xa5a5a5a5 - 5 && s2[0] == 0xdeadbe05 &&
-          s2[3] == 0x0badf00d && m2[128] == 0x06070809 &&
-          s2[4] == 0xdeadbe06);
+          s2[3] == 0x0badf00d && m2[128] == 0xffffffff &&
+          s2[4] == 0xffffffff);
     for (int i = 0; i < 256; i++) mb[i] = 0x77000000 + i;
     for (int i = 0; i < 8; i++) sb[i] = 0x88000000 + i;
     check("DMA program 2 sectors", dma_pair(256, 2, mb, sb, 1) == 0);

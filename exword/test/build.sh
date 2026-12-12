@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 SH_CC=${SH_CC:-sh-elf-gcc}
 command -v "$SH_CC" >/dev/null || { echo "Missing SH compiler: $SH_CC" >&2; exit 1; }
 FL="-mb -m4a-nofpu -O2 -ffreestanding -nostdlib -fno-pic -fno-builtin -Wall"
-for t in serial ubc btu usb sd nor fat norfl nand cp; do
+for t in serial ubc btu usb sd nor fat norfl nand rtc cp; do
     extra=""; [ -f ${t}_asm.S ] && extra=${t}_asm.S
     [ $t = btu ] && extra="btu_real/btu.c btu_real/btu_entry.S btu_real/probes.c"
     [ $t = norfl ] && extra="nkshim/norflash.c"
